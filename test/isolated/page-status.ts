@@ -31,6 +31,7 @@ class Node extends FakeEventTarget {
     child.remove()
     child.parent = this
     this.children.push(child)
+    MutationObserver.added(this, child)
   }
   remove() {
     if (!this.parent) return
@@ -40,8 +41,9 @@ class Node extends FakeEventTarget {
   contains(node: Node): boolean {
     return node === this || this.children.some((child) => child.contains(node))
   }
-  querySelectorAll(): Element[] {
-    return []
+  querySelectorAll(selector: string): Element[] {
+    if (selector !== "*") throw new Error(`Unsupported selector: ${selector}`)
+    return this.children.flatMap(child => child instanceof Element ? [child, ...child.querySelectorAll(selector)] : [])
   }
 }
 
@@ -143,8 +145,21 @@ class Document extends Node {
 }
 
 class MutationObserver {
-  observe() {}
-  disconnect() {}
+  private static readonly listeners = new Map<MutationObserver, Node>()
+  constructor(readonly notify: (records: { target: Node; addedNodes: Node[] }[]) => void) {}
+  observe(target: Node, options: { childList?: boolean }) {
+    if (options.childList) MutationObserver.listeners.set(this, target)
+  }
+  disconnect() {
+    MutationObserver.listeners.delete(this)
+  }
+  static added(parent: Node, child: Node) {
+    for (const [observer, root] of this.listeners) {
+      if (root.contains(parent)) queueMicrotask(() => {
+        if (this.listeners.has(observer)) observer.notify([{ target: parent, addedNodes: [child] }])
+      })
+    }
+  }
 }
 
 const shadows: ShadowRoot[] = []
@@ -198,6 +213,29 @@ beforeEach(() => {
 })
 
 describe("handoff card", () => {
+  test("another extension's UI stays connected while the agent runs and across a handoff", async () => {
+    const menu = document.createElement("com-1password-menu")
+    const frame = document.createElement("iframe")
+    frame.setAttribute("src", "chrome-extension://other-extension/panel.html")
+    const run = () => tell({ action: "page-status.set", status: { state: "running", owner: "session" } })
+    try {
+      document.documentElement.append(menu)
+      run()
+      expect(menu.isConnected).toBe(true)
+      document.documentElement.append(frame)
+      await settle()
+      expect(frame.isConnected).toBe(true)
+      waitFor()
+      expect(menu.isConnected && frame.isConnected).toBe(true)
+      button().dispatchEvent({ type: "click", isTrusted: true })
+      run()
+      expect(menu.isConnected && frame.isConnected).toBe(true)
+    } finally {
+      menu.remove()
+      frame.remove()
+    }
+  })
+
   test("shows in the top layer with the page's origin and the agent's message", () => {
     waitFor("Approve the payment")
     expect(host()?.popoverOpen).toBe(true)

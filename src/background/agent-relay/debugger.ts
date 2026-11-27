@@ -1,6 +1,6 @@
 import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { DebuggerHub } from "../debugger-hub"
-import { FOREIGN_FRAME, number, sleep, string, text, type AgentRelayLog } from "./wire"
+import { number, sleep, string, text, type AgentRelayLog } from "./wire"
 
 // about:blank with a fragment crashes Chrome and Vivaldi when navigated through CDP; the fragment means nothing on
 // about:blank, so send plain about:blank instead. The current page isn't checked, and url spelling varies.
@@ -39,14 +39,6 @@ export function createRelayDebugger(deps: {
       },
     )
 
-  const evictForeignFrames = async (tabId: number) => {
-    const result: unknown = await chrome.tabs
-      .sendMessage(tabId, { action: "evict-extension-frames" })
-      .catch(() => undefined)
-    const removed = isJsonObject(result) && typeof result.removed === "number" ? result.removed : 0
-    if (removed) deps.log.add("evict", { tabId, removed })
-  }
-
   const sendCommand = async (params: JsonObject | undefined): Promise<JsonObject> => {
     const tabId = number(params, "tabId")
     const method = string(params, "method")
@@ -55,44 +47,19 @@ export function createRelayDebugger(deps: {
     const navigateUrl = method === "Page.navigate" && typeof cdpParams?.url === "string" ? aboutBlankNavigation(cdpParams.url) : undefined
     const sendParams = navigateUrl !== undefined && navigateUrl !== cdpParams?.url ? { ...cdpParams, url: navigateUrl } : cdpParams
     const debuggee = sessionId ? { tabId, sessionId } : { tabId }
-    const call = async () => {
-      const result = await chrome.debugger.sendCommand(debuggee, method, sendParams)
-      return isJsonObject(result) ? result : {}
-    }
-    try {
-      return await call()
-    } catch (error) {
-      if (!FOREIGN_FRAME.test(text(error))) throw error
-      for (let attempt = 0; attempt < 2; attempt++) {
-        deps.log.add("cdp.recover", { tabId, cdp: method, attempt, error: text(error) })
-        await evictForeignFrames(tabId)
-        await sleep(45)
-        if (sessionId === undefined) await reattach(tabId)
-        try {
-          return await call()
-        } catch (retryError) {
-          if (!FOREIGN_FRAME.test(text(retryError))) throw retryError
-        }
-      }
-      // The page keeps a frame the debugger cannot get past; navigating without it still works.
-      if (sessionId === undefined && method === "Page.navigate" && navigateUrl !== undefined) {
-        deps.log.add("cdp.navigateFallback", { tabId })
-        await chrome.tabs.update(tabId, { url: navigateUrl })
-        return { frameId: String(tabId) }
-      }
-      throw error
-    }
+    // Let the relay report Chrome's refusal so the user can finish in the tab.
+    const result = await chrome.debugger.sendCommand(debuggee, method, sendParams)
+    return isJsonObject(result) ? result : {}
   }
 
   /**
-   * Chrome reports a foreign extension frame taking over as target_closed, the same as a closed tab. While
-   * the tab still exists, evict the frame and attach again; the relay then verifies the tab is still usable.
+   * Chrome can report target_closed while the tab still exists. Restore its attachment when Chrome allows it
+   * and let the relay reconcile the tab either way.
    */
   const recover = async (tabId: number, reason: string) => {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
     let kept = false
     if (tab) {
-      await evictForeignFrames(tabId)
       await sleep(45)
       kept = await reattach(tabId)
     }
@@ -102,5 +69,5 @@ export function createRelayDebugger(deps: {
     deps.send({ method: "debugger.detached", params: { tabId, reason, ...(kept ? { reattached: true } : {}) } })
   }
 
-  return { sendCommand, reattach, evictForeignFrames, recover }
+  return { sendCommand, recover }
 }

@@ -1,8 +1,6 @@
 // In-page status for tabs agents use through the browse relay: a "your turn" card when an agent hands
-// the page to the user (logins, 2FA, passkeys, payments). While an agent is running it also removes other
-// extensions' injected frames, which make Chrome drop the debugger. The background injects it (a classic
-// script: content scripts cannot import modules) only into the top frame of tabs agents use, again after
-// each navigation (src/background/page-scripts.ts).
+// the page to the user (logins, 2FA, passkeys, payments). The background injects this classic script
+// into the top frame of tabs agents use, including after navigation (src/background/page-scripts.ts).
 //
 // Pages must not be able to tell that agents use the tab, or to fake the user's answer: the script lives in
 // the extension's isolated world, adds nothing to the page's DOM until a handoff waits for the user, and then
@@ -28,20 +26,13 @@ let observer: MutationObserver | undefined
 // The background injects again after navigations; a document that already has the script keeps the first copy.
 if (!(globalThis as Loaded).__opencodeBrowserPageStatus) {
   ;(globalThis as Loaded).__opencodeBrowserPageStatus = true
-  chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message: unknown) => {
     if (typeof message !== "object" || message === null || !("action" in message)) return
-    if (message.action === "evict-extension-frames") {
-      sendResponse({ removed: evictForeignFrames(document) })
-      return
-    }
     if (message.action === "page-status.clear") return clear()
     const status = "status" in message ? pageStatusFromJson(message.status) : undefined
     if (message.action !== "page-status.set" || !status) return
     current = status
     completing = undefined
-    // Password managers stay usable while the tab is only lent or waits for the user; while an agent runs
-    // the debugger comes first.
-    if (status.state === "running") evictForeignFrames(document)
     render()
   })
   void chrome.runtime.sendMessage({ action: "page-status.ready" }).catch(() => undefined)
@@ -75,11 +66,8 @@ function render() {
     raise()
   }
   // The observer sees only this world's view of the DOM; the page can't see or disconnect it.
-  if ((current.state === "running" || showing) && document.documentElement) {
+  if (showing && document.documentElement) {
     observer ??= new MutationObserver((records) => {
-      if (!current) return
-      if (current.state === "running")
-        for (const record of records) for (const node of record.addedNodes) evictForeignFrames(node)
       if (!waiting()) return
       // A dialog the page opens (showModal sets `open`) goes into the top layer above the card.
       if (records.some((record) => record.attributeName === "open" && record.target !== host && opened(record.target) && covers(record.target)))
@@ -184,50 +172,6 @@ function raise() {
   } catch {
     // Another top-layer element (a modal dialog) can refuse it; the host still shows above the page.
   }
-}
-
-/**
- * Removes other extensions' frames and password-manager hosts (1Password's custom elements keep their UI in
- * closed shadow roots, so the host itself goes) from `root` and the open shadow roots inside it. A frame
- * from another extension makes Chrome refuse debugger commands or detach the debugger. Returns how many
- * elements it removed.
- */
-function evictForeignFrames(root: Node): number {
-  const own = `chrome-extension://${chrome.runtime.id}`
-  const foreign = (element: Element) => {
-    const tag = element.tagName.toLowerCase()
-    if (
-      tag.startsWith("com-1password-") ||
-      element.hasAttribute("data-onepassword-extension") ||
-      element.hasAttribute("data-lastpass-root") ||
-      element.id.startsWith("bitwarden-")
-    )
-      return true
-    if (tag !== "iframe" && tag !== "frame" && tag !== "object" && tag !== "embed") return false
-    const src = element.getAttribute("src") ?? element.getAttribute("data") ?? ""
-    return src.startsWith("chrome-extension://") && !src.startsWith(own)
-  }
-  let removed = 0
-  const visit = (node: Element | Document | ShadowRoot) => {
-    if (node instanceof Element && foreign(node)) {
-      node.remove()
-      removed++
-      return
-    }
-    if (node instanceof Element && node.shadowRoot) visit(node.shadowRoot)
-    for (const element of Array.from(node.querySelectorAll("*"))) {
-      // Skip what went with an element removed earlier in this walk.
-      if (!node.contains(element)) continue
-      if (foreign(element)) {
-        element.remove()
-        removed++
-        continue
-      }
-      if (element.shadowRoot) visit(element.shadowRoot)
-    }
-  }
-  if (root instanceof Element || root instanceof Document || root instanceof ShadowRoot) visit(root)
-  return removed
 }
 
 function create() {

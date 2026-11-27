@@ -190,16 +190,7 @@ test("Page.navigate to about:blank with a fragment is sent as about:blank; other
     sent.push({ method, params })
     return {}
   }
-  const { createRelayDebugger } = await import("../../src/background/agent-relay/debugger")
-  const { createAgentRelayLog } = await import("../../src/background/agent-relay/log")
-  const debuggerOps = createRelayDebugger({
-    log: createAgentRelayLog(),
-    relayTabs: new Set<number>(),
-    notify: () => {},
-    forget: () => {},
-    send: () => {},
-  })
-  const navigate = (params: JsonObject) => debuggerOps.sendCommand({ tabId: user.tabs[0]!.id, method: "Page.navigate", params })
+  const navigate = (params: JsonObject) => command("debugger.sendCommand", { tabId: user.tabs[0]!.id, method: "Page.navigate", params })
   try {
     const cases: Array<[string, string]> = [
       ["about:blank#section", "about:blank"],
@@ -213,24 +204,30 @@ test("Page.navigate to about:blank with a fragment is sent as about:blank; other
     ]
     for (const [input, expected] of cases) {
       const params: JsonObject = { url: input }
-      expect(await navigate(params)).toEqual({})
+      expect(await answerFor(navigate(params))).toEqual({})
       expect(sent.at(-1)).toEqual({ method: "Page.navigate", params: { url: expected } })
       expect(params).toEqual({ url: input })
     }
 
-    // When a foreign frame blocks CDP, the chrome.tabs.update fallback gets the same rewritten URL.
+    // Chrome owns this denial. The command must reach neither the debugger a second time nor another API.
     const updates: unknown[] = []
     const realUpdate = stub.chrome.tabs.update
     stub.chrome.tabs.update = async (id, change) => {
       updates.push(change)
       return realUpdate(id, change)
     }
-    debuggerApi.sendCommand = async () => {
-      throw new Error("Cannot access a chrome-extension:// URL of different extension")
+    const denial = new Error("Cannot access a chrome-extension:// URL of different extension")
+    const before = sent.length
+    debuggerApi.sendCommand = async (_debuggee, method, params) => {
+      sent.push({ method, params })
+      throw denial
     }
     try {
-      await navigate({ url: "about:blank#fallback" })
-      expect(updates.at(-1)).toEqual({ url: "about:blank" })
+      const id = navigate({ url: "about:blank#blocked" })
+      await until(() => replyFor(id) !== undefined)
+      expect(replyFor(id)?.error).toMatch(/different extension|protected|handoff/i)
+      expect(sent.slice(before)).toEqual([{ method: "Page.navigate", params: { url: "about:blank" } }])
+      expect(updates).toEqual([])
     } finally {
       stub.chrome.tabs.update = realUpdate
     }
