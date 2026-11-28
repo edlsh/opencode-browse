@@ -649,7 +649,7 @@ impl Relay {
                 };
                 return Err(RpcError::Remote(unattachable_message(tab, &url)));
             }
-            Err(RpcError::Remote(message)) if not_attached_error(message) && session.is_none() => {
+            Err(RpcError::Remote(message)) if not_attached_error(message) => {
                 if let Some(entry) = self.st().tabs.get_mut(&tab) {
                     entry.detached = true;
                     entry.focused = false;
@@ -659,7 +659,6 @@ impl Relay {
             }
             Ok(_) if session.is_none() => {
                 if let Some(entry) = self.st().tabs.get_mut(&tab) {
-                    entry.detached = false;
                     if std::mem::replace(&mut entry.protected_ui, false) {
                         crate::rlog!("tab.protected_ui", tabId = tab, blocked = false);
                     }

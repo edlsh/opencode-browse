@@ -122,6 +122,8 @@ impl Seen {
 struct TargetAnswers {
     queued: HashMap<i64, VecDeque<String>>,
     held: HashMap<i64, Arc<Notify>>,
+    /// Optional targetId override per tab (e.g. simulating a COOP cross-origin swap).
+    target_ids: HashMap<i64, String>,
     /// Tabs whose debugger is currently detached in the simulated browser (sendCommand returns "not attached").
     detached: std::collections::HashSet<i64>,
     /// Tabs currently covered by another extension's popup (debugger.attach returns the Chrome refusal).
@@ -200,7 +202,8 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                             let _ = replies.send(json!({ "id": id, "error": "Target.getTargetInfo failed" }));
                             continue;
                         }
-                        json!({ "targetInfo": { "targetId": format!("T{tab}"), "type": "page", "url": url, "title": "", "attached": true } })
+                        let target_id = urls.lock().unwrap().target_ids.get(&tab).cloned().unwrap_or_else(|| format!("T{tab}"));
+                        json!({ "targetInfo": { "targetId": target_id, "type": "page", "url": url, "title": "", "attached": true } })
                     }
                     "Runtime.evaluate" => json!({ "result": { "type": "number", "value": 42 } }),
                     "Network.getCookies" => json!({ "cookies": [{ "domain": "example.com" }, { "domain": "bank.com" }] }),
@@ -1715,14 +1718,24 @@ async fn protected_ui_real_detach_recovers_on_next_call_and_on_handoff_continue(
     assert!(blocked.to_string().contains("Another extension's popup"), "{blocked}");
     assert!(relay.st().tabs.contains_key(&tab));
 
-    // User dismisses the popup (no synthetic Page.frameDetached). The very next CDP call actively reattaches.
+    // User dismisses the popup (no synthetic Page.frameDetached). The very next CDP call actively reattaches and
+    // drops the stale TabCdp handle so browse-page rebuilds isolated worlds and child OOPIFs.
+    let state_before = browser.state(tab).await.unwrap();
     urls.lock().unwrap().protected_popup.remove(&tab);
     let recovered = cdp.send("Runtime.evaluate", json!({ "expression": "6*7" }), None).await.unwrap();
     assert_eq!(recovered["result"]["value"], 42);
     assert!(relay.st().tabs.get(&tab).is_some_and(|t| !t.detached && !t.protected_ui));
+    let cdp_after = browser.cdp(tab).await.unwrap();
+    assert!(!Arc::ptr_eq(&cdp, &cdp_after), "detach recovery must replace the cached TabCdp handle");
+    assert!(Arc::ptr_eq(&state_before, &browser.state(tab).await.unwrap()), "detach recovery keeps TabState");
 
-    // Now detach again and start a handoff: clicking Continue must reattach BEFORE run_handoff returns so an
-    // immediate trailing CDP call (like browse-core's page.url()) succeeds without error.
+    // A child-session "not attached" error also marks the tab detached and triggers ensure_attached.
+    urls.lock().unwrap().detached.insert(tab);
+    let _ = cdp_after.send("Runtime.evaluate", json!({ "expression": "1" }), Some("STALE-CHILD")).await;
+    assert!(relay.st().tabs.get(&tab).is_some_and(|t| !t.detached), "child-session not-attached error must reattach the tab");
+
+    // Now detach again, start a handoff, and simulate a COOP cross-origin redirect swapping targetId during handoff:
+    // clicking Continue must reattach BEFORE run_handoff returns while keeping TabState and the handoff outcome intact.
     {
         let mut answers = urls.lock().unwrap();
         answers.detached.insert(tab);
@@ -1735,12 +1748,28 @@ async fn protected_ui_real_detach_recovers_on_next_call_and_on_handoff_continue(
     eventually("handoff started", || relay.st().handoffs.contains_key(&tab)).await;
     let handoff_id = relay.st().handoffs.get(&tab).unwrap().id.clone();
 
-    urls.lock().unwrap().protected_popup.remove(&tab);
+    {
+        let mut answers = urls.lock().unwrap();
+        answers.protected_popup.remove(&tab);
+        answers.detached.remove(&tab);
+        answers.target_ids.insert(tab, format!("T{tab}-COOP"));
+    }
+    // A renewed attachment after a COOP target_id swap while handoff is still active must NOT cancel the handoff.
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "reattached": true } })).unwrap();
+    eventually("renewed with COOP target_id", || relay.st().tabs.get(&tab).is_some_and(|t| t.target_id == format!("T{tab}-COOP") && !t.detached)).await;
+    assert!(relay.st().handoffs.contains_key(&tab), "COOP target_id swap during recovery must keep active handoff alive");
+
+    // Detach once more while handoff waits, then click Continue so run_handoff reattaches before returning.
+    urls.lock().unwrap().detached.insert(tab);
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed" } })).unwrap();
+    eventually("detached again before continue", || relay.st().tabs.get(&tab).is_some_and(|t| t.detached)).await;
+
     events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
     let result = waiter.await.unwrap().unwrap();
     assert_eq!(result.outcome, "continued");
-    assert!(relay.st().tabs.get(&tab).is_some_and(|t| !t.detached && !t.protected_ui));
-    assert!(seen.commands("debugger.attach").len() >= 3, "open + on-demand reattach + handoff reattach");
+    assert!(relay.st().tabs.get(&tab).is_some_and(|t| !t.detached && !t.protected_ui && t.target_id == format!("T{tab}-COOP")));
+    assert!(Arc::ptr_eq(&state_before, &browser.state(tab).await.unwrap()), "COOP target_id swap while detached keeps TabState");
+    assert!(seen.commands("debugger.attach").len() >= 4, "open + on-demand + child-session + handoff reattach");
     let after = browser.cdp(tab).await.unwrap().send("Runtime.evaluate", json!({ "expression": "6*7" }), None).await.unwrap();
     assert_eq!(after["result"]["value"], 42);
 }

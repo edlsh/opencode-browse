@@ -49,6 +49,9 @@ pub struct Attach {
     pub fresh_popup: bool,
     /// Only this page: a tab id that now shows another page (the browser restarted) is let go again.
     pub expect_target: Option<String>,
+    /// Recovering a live tab after a debugger detach or renewal: resets the cached TabCdp handle and keeps state/handoffs
+    /// even if a cross-origin navigation swapped `targetId`.
+    pub recovering: bool,
     pub timeout: Duration,
 }
 
@@ -68,6 +71,7 @@ impl Attach {
             restore: false,
             fresh_popup: false,
             expect_target: None,
+            recovering: false,
             timeout: ATTACH_TIMEOUT,
         }
     }
@@ -81,6 +85,7 @@ impl Attach {
         attach.created_at = Some(tab.created_at.clone());
         attach.chosen = tab.chosen.clone();
         attach.fresh_popup = tab.fresh_popup;
+        attach.recovering = true;
         attach
     }
 }
@@ -166,26 +171,28 @@ impl Relay {
         {
             let mut st = self.st();
             let previous = st.tabs.remove(&tab);
+            let recovering = attach.recovering || previous.as_ref().is_some_and(|p| p.detached);
             if let Some(previous) = &previous
                 && previous.target_id != target_id
-                && !previous.detached
+                && !recovering
                 && let Some(mut handoff) = st.handoffs.remove(&tab)
             {
                 handoff.done.take().map(|done| done.send("closed"));
             }
             let kept_chosen = previous.as_ref().and_then(|t| t.chosen.clone());
             let attach_lock = previous.as_ref().map(|t| t.attach_lock.clone()).unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
-            // A renewed attachment on the same target keeps its event stream and state; recovering from a detach
-            // drops the cached TabCdp handle so browse-page rebuilds its isolated worlds and child OOPIF sessions.
+            // Recovering from a detach or renewal always drops the cached TabCdp handle so browse-page rebuilds its
+            // isolated worlds and child OOPIF sessions, while keeping TabState, busy_keys and warnings (even across a
+            // COOP target_id swap).
             let (events, cdp, state, busy_keys, warnings) = match previous {
                 Some(previous) if previous.target_id == target_id => (
                     previous.events,
-                    if previous.detached { None } else { previous.cdp },
+                    if recovering { None } else { previous.cdp },
                     previous.state,
                     previous.busy_keys,
                     previous.warnings,
                 ),
-                Some(previous) if previous.detached => (
+                Some(previous) if recovering => (
                     broadcast::channel(EVENT_BUFFER).0,
                     None,
                     previous.state,
@@ -757,10 +764,11 @@ impl Relay {
         match reason {
             "target_closed" => {
                 let renewed = params.get("reattached") == Some(&Value::Bool(true));
-                let Some(again) = self.st().tabs.get(&tab).map(Attach::again) else { return };
+                let Some((again, attach_lock)) = self.st().tabs.get(&tab).map(|t| (Attach::again(t), t.attach_lock.clone())) else { return };
                 if renewed {
                     rlog!("debugger.renewed", tabId = tab);
-                    let mut attach = again;
+                    let _guard = attach_lock.lock().await;
+                    let mut attach = self.st().tabs.get(&tab).map(Attach::again).unwrap_or(again);
                     attach.already_attached = true;
                     match self.setup_tab(attach).await {
                         Ok(_) => return,
@@ -789,7 +797,12 @@ impl Relay {
                 for delay in [50u64, 100, 150] {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     match self.debugger_raw(tab, None, "Target.getTargetInfo", json!({}), Some(INVENTORY_TIMEOUT)).await {
-                        Ok(_) => return,
+                        Ok(_) => {
+                            if let Some(entry) = self.st().tabs.get_mut(&tab) {
+                                entry.detached = false;
+                            }
+                            return;
+                        }
                         Err(RpcError::Remote(message)) if crate::relay::not_attached_error(&message) => break,
                         Err(RpcError::Remote(message)) if message == crate::relay::protected_ui_message(tab) => {
                             if let Some(entry) = self.st().tabs.get_mut(&tab) {

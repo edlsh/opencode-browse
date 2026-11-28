@@ -35,8 +35,10 @@ class Node extends FakeEventTarget {
   }
   remove() {
     if (!this.parent) return
-    this.parent.children.splice(this.parent.children.indexOf(this), 1)
+    const parent = this.parent
+    parent.children.splice(parent.children.indexOf(this), 1)
     this.parent = undefined
+    MutationObserver.removed(parent, this)
   }
   contains(node: Node): boolean {
     return node === this || this.children.some((child) => child.contains(node))
@@ -146,7 +148,7 @@ class Document extends Node {
 
 class MutationObserver {
   private static readonly listeners = new Map<MutationObserver, Node>()
-  constructor(readonly notify: (records: { target: Node; addedNodes: Node[] }[]) => void) {}
+  constructor(readonly notify: (records: { type?: string; target: Node; addedNodes?: Node[]; removedNodes?: Node[] }[]) => void) {}
   observe(target: Node, options: { childList?: boolean }) {
     if (options.childList) MutationObserver.listeners.set(this, target)
   }
@@ -156,7 +158,14 @@ class MutationObserver {
   static added(parent: Node, child: Node) {
     for (const [observer, root] of this.listeners) {
       if (root.contains(parent)) queueMicrotask(() => {
-        if (this.listeners.has(observer)) observer.notify([{ target: parent, addedNodes: [child] }])
+        if (this.listeners.has(observer)) observer.notify([{ type: "childList", target: parent, addedNodes: [child], removedNodes: [] }])
+      })
+    }
+  }
+  static removed(parent: Node, child: Node) {
+    for (const [observer, root] of this.listeners) {
+      if (root.contains(parent)) queueMicrotask(() => {
+        if (this.listeners.has(observer)) observer.notify([{ type: "childList", target: parent, addedNodes: [], removedNodes: [child] }])
       })
     }
   }
@@ -393,5 +402,26 @@ describe("retop", () => {
     document.dispatchEvent({ type: "fullscreenchange", target: document })
     expect(note.dataset.visible).toBeUndefined()
     expect(note.textContent).toBe("")
+  })
+
+  test("clears the inert hint when a modal dialog is removed from the DOM", async () => {
+    const dialog = new HTMLDialogElement("DIALOG")
+    dialog.open = true
+    dialog.modal = true
+    document.documentElement.append(dialog)
+    const doc = document as unknown as { querySelector?: (selector: string) => Element | null }
+    doc.querySelector = (selector: string) => (selector === "dialog:modal" && dialog.isConnected && dialog.modal ? dialog : null)
+    try {
+      waitFor()
+      const note = card().getElementById("inert-note")!
+      expect(note.dataset.visible).toBe("true")
+      dialog.remove()
+      await settle()
+      expect(note.dataset.visible).toBeUndefined()
+      expect(note.textContent).toBe("")
+    } finally {
+      delete doc.querySelector
+      dialog.remove()
+    }
   })
 })

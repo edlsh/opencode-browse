@@ -70,12 +70,16 @@ function render() {
   if (showing && document.documentElement) {
     observer ??= new MutationObserver((records) => {
       if (!waiting()) return
-      // A dialog the page opens (showModal sets `open`) goes into the top layer above the card.
+      // A dialog the page opens (showModal sets `open`) goes into the top layer above the card; a SPA unmount can
+      // also remove a modal dialog directly from the DOM without firing a toggle or open-attribute change.
       if (records.some((record) => record.attributeName === "open" && record.target !== host)) {
         syncInertNote()
         if (records.some((record) => record.attributeName === "open" && record.target !== host && opened(record.target) && covers(record.target)))
           retop()
-      } else if (records.some((record) => record.target === host || record.target === edge || !host?.isConnected || !edge?.isConnected)) raise()
+      } else {
+        if (records.some((record) => record.type === "childList" || record.addedNodes?.length || record.removedNodes?.length)) syncInertNote()
+        if (records.some((record) => record.target === host || record.target === edge || !host?.isConnected || !edge?.isConnected)) raise()
+      }
     })
     observer.observe(document.documentElement, { childList: true, subtree: true, attributeFilter: ["open"] })
     if (host) observer.observe(host, { attributes: true })
@@ -144,9 +148,11 @@ function syncInertNote() {
   const note = root?.getElementById("inert-note")
   if (!note) return
   if (isInertOverModal()) {
-    note.textContent = "A page dialog is blocking clicks here — close it or click the browse toolbar button to continue."
-    note.dataset.visible = "true"
-  } else {
+    if (note.dataset.visible !== "true") {
+      note.textContent = "A page dialog is blocking clicks here — close it or click the browse toolbar button to continue."
+      note.dataset.visible = "true"
+    }
+  } else if (note.dataset.visible !== undefined) {
     note.textContent = ""
     delete note.dataset.visible
   }
