@@ -63,6 +63,7 @@ function render() {
     const button = shadow.getElementById("continue") as HTMLButtonElement
     button.disabled = completing === current.handoffId
     button.textContent = completing === current.handoffId ? "Continuing…" : "Continue"
+    syncInertNote()
     raise()
   }
   // The observer sees only this world's view of the DOM; the page can't see or disconnect it.
@@ -70,9 +71,11 @@ function render() {
     observer ??= new MutationObserver((records) => {
       if (!waiting()) return
       // A dialog the page opens (showModal sets `open`) goes into the top layer above the card.
-      if (records.some((record) => record.attributeName === "open" && record.target !== host && opened(record.target) && covers(record.target)))
-        retop()
-      else if (records.some((record) => record.target === host || record.target === edge || !host?.isConnected || !edge?.isConnected)) raise()
+      if (records.some((record) => record.attributeName === "open" && record.target !== host)) {
+        syncInertNote()
+        if (records.some((record) => record.attributeName === "open" && record.target !== host && opened(record.target) && covers(record.target)))
+          retop()
+      } else if (records.some((record) => record.target === host || record.target === edge || !host?.isConnected || !edge?.isConnected)) raise()
     })
     observer.observe(document.documentElement, { childList: true, subtree: true, attributeFilter: ["open"] })
     if (host) observer.observe(host, { attributes: true })
@@ -126,8 +129,32 @@ function watchTopLayer(on: boolean) {
   document[method]("fullscreenchange", onTopLayer, true)
 }
 
+/** Whether a modal dialog or fullscreen element makes non-descendant top-layer popovers inert in Chromium. */
+function isInertOverModal() {
+  if (document.fullscreenElement) return true
+  if (typeof document.querySelector !== "function") return false
+  try {
+    return document.querySelector("dialog:modal") !== null
+  } catch {
+    return false
+  }
+}
+
+function syncInertNote() {
+  const note = root?.getElementById("inert-note")
+  if (!note) return
+  if (isInertOverModal()) {
+    note.textContent = "A page dialog is blocking clicks here — close it or click the browse toolbar button to continue."
+    note.dataset.visible = "true"
+  } else {
+    note.textContent = ""
+    delete note.dataset.visible
+  }
+}
+
 function onTopLayer(event: Event) {
   if (!waiting() || event.target === host) return
+  syncInertNote()
   if (event.type === "toggle" && ((event as ToggleEvent).newState !== "open" || !covers(event.target as Node))) return
   if (event.type === "fullscreenchange" && !document.fullscreenElement) return
   retop()
@@ -185,6 +212,7 @@ function create() {
       <div id="head"><span id="dot"></span><span id="title">Your turn</span><span id="source">${MARK}browse</span></div>
       <p id="origin"></p>
       <p id="message"></p>
+      <p id="inert-note"></p>
       <div id="actions"><button id="continue" type="button">Continue</button></div>
     </div>
     <div id="pill" role="status" aria-live="polite">${MARK}<span id="label"></span><span id="light"></span></div>`
@@ -262,6 +290,8 @@ const STYLE = `
   #source .mark { width: 7px; height: 9px; }
   #origin { margin: 6px 0 0; color: var(--fg); font-size: 12px; font-weight: 500; line-height: 17px; overflow-wrap: anywhere; }
   #message { margin: 6px 0 12px; color: var(--muted); font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
+  #inert-note { display: none; margin: -4px 0 10px; color: var(--waiting); font-size: 11.5px; line-height: 16px; }
+  #inert-note[data-visible="true"] { display: block; }
   #actions { display: flex; justify-content: flex-end; }
   #continue { all: unset; box-sizing: border-box; cursor: pointer; height: 28px; padding: 0 12px; border-radius: 7px;
     background: var(--button); color: var(--button-fg); font-family: inherit; font-size: 13px; font-weight: 500; line-height: 28px;

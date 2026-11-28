@@ -144,10 +144,8 @@ impl Cdp for TabCdp {
         if let Some(tab) = self.relay.st().tabs.get_mut(&self.tab) {
             tab.touch();
         }
-        if session_id.is_none() {
-            self.relay.focus_for_call(self.tab).await;
-        }
-        let params = if method == "Emulation.setFocusEmulationEnabled" && session_id.is_none() {
+        self.relay.focus_for_call(self.tab).await;
+        let params = if method == "Emulation.setFocusEmulationEnabled" {
             json!({ "enabled": self.relay.st().tabs.get(&self.tab).is_some_and(|t| t.focused) })
         } else {
             params

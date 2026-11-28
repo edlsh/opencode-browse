@@ -7,6 +7,12 @@ import { DebuggerHub } from "./debugger-hub"
 // user visits. Injecting twice is harmless; the script keeps its first copy in a document.
 
 const FILE = "content.js"
+/** Tabs whose page-status script must survive navigation even while chrome.debugger is detached (e.g. during a handoff). */
+const watchers: Array<(tabId: number) => boolean> = []
+
+export function watch(check: (tabId: number) => boolean) {
+  watchers.push(check)
+}
 
 /** Injects the page-status script into the tab's top frame; restricted pages (chrome://, the Web Store) refuse it. */
 async function inject(tabId: number) {
@@ -33,5 +39,5 @@ export async function send(tabId: number, message: object) {
 // "complete" too.
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.status !== "loading" && change.status !== "complete") return
-  if (DebuggerHub.attachedTabs().includes(tabId)) void inject(tabId)
+  if (DebuggerHub.attachedTabs().includes(tabId) || watchers.some((check) => check(tabId))) void inject(tabId)
 })

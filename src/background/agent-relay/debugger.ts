@@ -14,15 +14,18 @@ function aboutBlankNavigation(url: string): string {
   return url
 }
 
+const PROTECTED_UI_ERROR = /cannot access a chrome-extension:\/\/ url of different extension/i
+
 export function createRelayDebugger(deps: {
   readonly log: AgentRelayLog
   readonly relayTabs: Set<number>
   readonly notify: () => void
   readonly forget: (tabId: number) => void
+  readonly preserveOnDetach: (tabId: number) => boolean
   readonly send: (message: JsonObject) => void
 }) {
-  /** Re-attaches the relay to a tab whose debugger dropped; true when it is attached again. */
-  const reattach = (tabId: number) =>
+  /** Re-attaches the relay to a tab whose debugger dropped. */
+  const reattach = (tabId: number): Promise<{ ok: true } | { ok: false; protectedUi: boolean }> =>
     DebuggerHub.attach(tabId).then(
       () => {
         // A new attachment starts without the relay's focus emulation, which keeps a background tab from throttling.
@@ -31,11 +34,12 @@ export function createRelayDebugger(deps: {
           deps.relayTabs.add(tabId)
           deps.notify()
         }
-        return true
+        return { ok: true as const }
       },
       (error: unknown) => {
-        deps.log.add("reattach.error", { tabId, error: text(error) })
-        return false
+        const message = text(error)
+        deps.log.add("reattach.error", { tabId, error: message })
+        return { ok: false as const, protectedUi: PROTECTED_UI_ERROR.test(message) }
       },
     )
 
@@ -58,13 +62,17 @@ export function createRelayDebugger(deps: {
    */
   const recover = async (tabId: number, reason: string) => {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-    let kept = false
+    let result: { ok: true } | { ok: false; protectedUi: boolean } = { ok: false, protectedUi: false }
     if (tab) {
       await sleep(45)
-      kept = await reattach(tabId)
+      result = await reattach(tabId)
     }
-    if (!kept) deps.forget(tabId)
-    deps.log.add("debugger.recovered", { tabId, ok: kept })
+    const kept = result.ok
+    // Keep tracking & handoff state alive when another extension's popup (e.g. a password manager) blocked reattach or a
+    // handoff is actively waiting on the user, so redirects still re-inject and restore the Continue card.
+    const preserve = Boolean(tab) && !kept && (result.protectedUi || deps.preserveOnDetach(tabId))
+    if (!kept && !preserve) deps.forget(tabId)
+    deps.log.add("debugger.recovered", { tabId, ok: kept, ...(preserve ? { preserved: true } : {}) })
     // A new attachment starts with no domains enabled: the relay sets the tab up again when it's told so.
     deps.send({ method: "debugger.detached", params: { tabId, reason, ...(kept ? { reattached: true } : {}) } })
   }

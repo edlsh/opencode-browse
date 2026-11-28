@@ -85,6 +85,10 @@ pub struct Tab {
     pub protected_ui: bool,
     /// Child frames showing another extension's document; their events are hidden from tools.
     pub protected_frames: HashSet<String>,
+    /// Chrome detached the debugger while the tab stayed ours (for example while another extension's popup opened).
+    pub detached: bool,
+    /// Serializes reattach attempts for this tab without holding `State` across awaits.
+    pub attach_lock: Arc<tokio::sync::Mutex<()>>,
     /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
     pub unattachable: bool,
     /// browse is closing it (an agent asked): its going away is no news to the agent.
@@ -592,8 +596,27 @@ impl Relay {
         });
     }
 
-    /// A CDP command for a tab (or one of its child sessions) through chrome.debugger.
+    /// A CDP command for a tab (or one of its child sessions) through chrome.debugger. If the debugger detached while
+    /// the tab stayed ours (e.g. a password manager popup), actively reattaches before sending the command.
     pub async fn debugger(&self, tab: i64, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
+        if self.st().tabs.get(&tab).is_some_and(|t| t.detached) {
+            self.me().ensure_attached(tab).await?;
+        }
+        let result = self.debugger_raw(tab, session, method, params.clone(), timeout).await;
+        if let Err(RpcError::Remote(ref message)) = result
+            && not_attached_error(message)
+            && self.st().tabs.get(&tab).is_some_and(|t| !t.closing)
+        {
+            self.me().ensure_attached(tab).await?;
+            if session.is_none() {
+                return self.debugger_raw(tab, None, method, params, timeout).await;
+            }
+        }
+        result
+    }
+
+    /// Sends one CDP command directly without attempting to reattach first (used by setup_tab and detach probes).
+    pub async fn debugger_raw(&self, tab: i64, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
         let Some((link, local)) = self.st().browser_tab(tab) else { return Err(RpcError::NotConnected(NOT_CONNECTED.into())) };
         let mut wire = json!({ "tabId": local, "method": method, "params": if params.is_null() { json!({}) } else { params } });
         if let Some(session) = session {
@@ -608,16 +631,14 @@ impl Relay {
         };
         match &result {
             Err(RpcError::Remote(message)) if missing_tab(message) => self.me().forget_missing_tab(tab, method),
-            Err(RpcError::Remote(message))
-                if protected_ui_error(message) || (message.contains("not attached") && self.st().tabs.get(&tab).is_some_and(|t| t.protected_ui)) =>
-            {
+            Err(RpcError::Remote(message)) if protected_ui_error(message) => {
                 if let Some(entry) = self.st().tabs.get_mut(&tab)
                     && !std::mem::replace(&mut entry.protected_ui, true) {
                         crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
                     }
                 return Err(RpcError::Remote(protected_ui_message(tab)));
             }
-            Err(RpcError::Remote(message)) if unattachable_error(message) || (message.contains("not attached") && self.st().tabs.get(&tab).is_some_and(|t| t.unattachable)) => {
+            Err(RpcError::Remote(message)) if unattachable_error(message) => {
                 let url = {
                     let mut st = self.st();
                     let Some(entry) = st.tabs.get_mut(&tab) else { return result };
@@ -628,8 +649,17 @@ impl Relay {
                 };
                 return Err(RpcError::Remote(unattachable_message(tab, &url)));
             }
+            Err(RpcError::Remote(message)) if not_attached_error(message) && session.is_none() => {
+                if let Some(entry) = self.st().tabs.get_mut(&tab) {
+                    entry.detached = true;
+                    entry.focused = false;
+                    entry.children.clear();
+                    entry.suppressed.clear();
+                }
+            }
             Ok(_) if session.is_none() => {
                 if let Some(entry) = self.st().tabs.get_mut(&tab) {
+                    entry.detached = false;
                     if std::mem::replace(&mut entry.protected_ui, false) {
                         crate::rlog!("tab.protected_ui", tabId = tab, blocked = false);
                     }
@@ -736,6 +766,11 @@ impl Relay {
 /// "No tab with given id 7." from chrome.debugger, "No tab with id: 7." from chrome.tabs.
 pub fn missing_tab(message: &str) -> bool {
     message.contains("No tab with given id") || message.contains("No tab with id")
+}
+
+/// "Debugger is not attached to the tab with id: 7." from chrome.debugger.sendCommand.
+pub fn not_attached_error(message: &str) -> bool {
+    message.to_lowercase().contains("not attached")
 }
 
 /// chrome.debugger refuses every command for a tab while another extension's frame is in it.

@@ -122,6 +122,10 @@ impl Seen {
 struct TargetAnswers {
     queued: HashMap<i64, VecDeque<String>>,
     held: HashMap<i64, Arc<Notify>>,
+    /// Tabs whose debugger is currently detached in the simulated browser (sendCommand returns "not attached").
+    detached: std::collections::HashSet<i64>,
+    /// Tabs currently covered by another extension's popup (debugger.attach returns the Chrome refusal).
+    protected_popup: std::collections::HashSet<i64>,
 }
 
 type TargetUrls = Arc<Mutex<TargetAnswers>>;
@@ -163,10 +167,23 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                     json!({ "tabId": tab })
                 }
                 "debugger.attach" => {
+                    let tab = params["tabId"].as_i64().unwrap_or(0);
+                    let mut answers = urls.lock().unwrap();
+                    if answers.protected_popup.contains(&tab) {
+                        let _ = replies.send(json!({ "id": id, "error": "Could not attach to this tab: Cannot access a chrome-extension:// URL of different extension" }));
+                        continue;
+                    }
+                    answers.detached.remove(&tab);
                     json!({})
                 }
                 "settings.get" | "settings.set" => json!({ "settings": { "window": "current", "grouping": "shared", "idleMinutes": 10, "humanInput": "on", "handoffNotifications": "recording" } }),
-                "debugger.sendCommand" => match params["method"].as_str().unwrap_or("") {
+                "debugger.sendCommand" => {
+                    let tab = params["tabId"].as_i64().unwrap_or(0);
+                    if urls.lock().unwrap().detached.contains(&tab) {
+                        let _ = replies.send(json!({ "id": id, "error": format!("Debugger is not attached to the tab with id: {tab}.") }));
+                        continue;
+                    }
+                    match params["method"].as_str().unwrap_or("") {
                     "Target.getTargetInfo" => {
                         let tab = params["tabId"].as_i64().unwrap();
                         let (url, hold) = {
@@ -201,6 +218,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         continue;
                     }
                     _ => json!({}),
+                    }
                 },
                 _ => json!({}),
             };
@@ -1664,4 +1682,86 @@ async fn chosen_ids_are_unique_across_two_browsers_and_new_takes_the_browser_opt
     let other = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "second-id", "browser": "test-chrome-2" })).await).unwrap());
     assert_ne!(other["tab"], named);
     assert_eq!(second_seen.commands("tabs.create").len(), 1);
+}
+
+#[tokio::test]
+async fn protected_ui_real_detach_recovers_on_next_call_and_on_handoff_continue() {
+    let urls = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-protected-real", 520, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = browser.cdp(tab).await.unwrap();
+
+    // A password manager injects a foreign extension frame, then Chrome detaches the debugger (real Chrome sends no
+    // Page.frameDetached while detached).
+    events
+        .send(json!({
+            "method": "debugger.event",
+            "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": "PM", "parentId": format!("T{tab}"), "url": "chrome-extension://manager/menu.html" } } }
+        }))
+        .unwrap();
+    eventually("protected_ui set", || relay.st().tabs.get(&tab).is_some_and(|t| t.protected_ui)).await;
+    {
+        let mut answers = urls.lock().unwrap();
+        answers.detached.insert(tab);
+        answers.protected_popup.insert(tab);
+    }
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed" } })).unwrap();
+    eventually("tab marked detached", || relay.st().tabs.get(&tab).is_some_and(|t| t.detached)).await;
+
+    // While the popup is genuinely open, CDP calls report the popup without dropping the tab.
+    let blocked = cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap_err();
+    assert!(blocked.to_string().contains("Another extension's popup"), "{blocked}");
+    assert!(relay.st().tabs.contains_key(&tab));
+
+    // User dismisses the popup (no synthetic Page.frameDetached). The very next CDP call actively reattaches.
+    urls.lock().unwrap().protected_popup.remove(&tab);
+    let recovered = cdp.send("Runtime.evaluate", json!({ "expression": "6*7" }), None).await.unwrap();
+    assert_eq!(recovered["result"]["value"], 42);
+    assert!(relay.st().tabs.get(&tab).is_some_and(|t| !t.detached && !t.protected_ui));
+
+    // Now detach again and start a handoff: clicking Continue must reattach BEFORE run_handoff returns so an
+    // immediate trailing CDP call (like browse-core's page.url()) succeeds without error.
+    {
+        let mut answers = urls.lock().unwrap();
+        answers.detached.insert(tab);
+        answers.protected_popup.insert(tab);
+    }
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed" } })).unwrap();
+    eventually("detached before handoff", || relay.st().tabs.get(&tab).is_some_and(|t| t.detached)).await;
+    let handoff_relay = relay.clone();
+    let waiter = tokio::spawn(async move { handoff_relay.run_handoff(tab, "Sign in with password manager", Duration::from_secs(5)).await });
+    eventually("handoff started", || relay.st().handoffs.contains_key(&tab)).await;
+    let handoff_id = relay.st().handoffs.get(&tab).unwrap().id.clone();
+
+    urls.lock().unwrap().protected_popup.remove(&tab);
+    events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
+    let result = waiter.await.unwrap().unwrap();
+    assert_eq!(result.outcome, "continued");
+    assert!(relay.st().tabs.get(&tab).is_some_and(|t| !t.detached && !t.protected_ui));
+    assert!(seen.commands("debugger.attach").len() >= 3, "open + on-demand reattach + handoff reattach");
+    let after = browser.cdp(tab).await.unwrap().send("Runtime.evaluate", json!({ "expression": "6*7" }), None).await.unwrap();
+    assert_eq!(after["result"]["value"], 42);
+}
+
+#[tokio::test]
+async fn focus_emulation_propagates_to_child_iframe_sessions() {
+    let (h, seen, events) = connected("profile-oopif-focus", 530).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = browser.cdp(tab).await.unwrap();
+
+    // Attach a child OOPIF iframe while a call is focused on the tab.
+    let _ = cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
+    relay.st().tabs.get_mut(&tab).unwrap().focused = true;
+    let attached = json!({ "sessionId": "OOPIF-1", "targetInfo": { "targetId": "F-OOPIF", "type": "iframe", "url": "https://frame.example/" }, "waitingForDebugger": false });
+    events.send(json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Target.attachedToTarget", "params": attached } })).unwrap();
+    eventually("child focus emulation sent", || {
+        seen.cdp("Emulation.setFocusEmulationEnabled")
+            .iter()
+            .any(|c| c["params"]["sessionId"] == "OOPIF-1" && c["params"]["params"]["enabled"] == true)
+    })
+    .await;
 }

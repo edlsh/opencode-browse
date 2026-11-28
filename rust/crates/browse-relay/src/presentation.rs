@@ -233,39 +233,48 @@ impl Relay {
         picked.len()
     }
 
-    /// While a call works in a tab, the page sees it focused, so background tabs aren't throttled.
+    /// While a call works in a tab, the page (and its child OOPIF iframes) sees it focused, so background tabs
+    /// aren't throttled and cross-origin iframe inputs accept programmatic focus.
     pub async fn focus_for_call(&self, tab: i64) {
-        let needed = {
+        let (needed, children) = {
             let mut st = self.st();
             let busy = st.tab_busy(tab);
             match st.tabs.get_mut(&tab) {
                 Some(entry) if busy && !entry.focused => {
                     entry.focused = true;
-                    true
+                    let children: Vec<String> = entry.children.iter().filter(|(_, c)| c.kind == "iframe").map(|(s, _)| s.clone()).collect();
+                    (true, children)
                 }
-                _ => false,
+                _ => (false, Vec::new()),
             }
         };
         if needed {
             let _ = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(Duration::from_secs(3))).await;
+            for child in children {
+                let _ = self.debugger(tab, Some(&child), "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(Duration::from_secs(3))).await;
+            }
         }
     }
 
     /// Drops the focus a call held; a keepVisible agent tab keeps it unless `all`.
     pub fn release_focus(&self, tab: i64, all: bool) {
-        let release = {
+        let (release, children) = {
             let mut st = self.st();
             match st.tabs.get_mut(&tab) {
                 Some(t) if t.focused && (all || !(t.options.keep_visible && t.owner == Owner::Relay)) => {
                     t.focused = false;
                     t.touch();
-                    true
+                    let children: Vec<String> = t.children.iter().filter(|(_, c)| c.kind == "iframe").map(|(s, _)| s.clone()).collect();
+                    (true, children)
                 }
-                _ => false,
+                _ => (false, Vec::new()),
             }
         };
         if release {
             self.debugger_best_effort(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }));
+            for child in children {
+                self.debugger_best_effort(tab, Some(child), "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }));
+            }
         }
     }
 
@@ -317,6 +326,30 @@ impl Relay {
         pending.done();
         self.finish_handoff_id(tab, &id, outcome);
         rlog!("handoff.finished", tabId = tab, outcome = outcome);
+        if outcome == "continued" {
+            let (detached, protected) = {
+                let st = self.st();
+                st.tabs.get(&tab).map(|t| (t.detached, t.protected_ui)).unwrap_or((false, false))
+            };
+            if detached {
+                let _ = self.ensure_attached_with_retry(tab, &[150, 300, 500, 500]).await;
+            } else if protected {
+                // Still attached, but a popup may have just been dismissed: probe briefly so protected_ui clears
+                // before trailing execute calls (e.g. page.url()) run.
+                for delay in [0u64, 150, 300, 500] {
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    if self.debugger_raw(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(3))).await.is_ok() {
+                        break;
+                    }
+                    if self.st().tabs.get(&tab).is_some_and(|t| t.detached) {
+                        let _ = self.ensure_attached_with_retry(tab, &[150, 300, 500]).await;
+                        break;
+                    }
+                }
+            }
+        }
         self.refresh_presentation(tab, false);
         Ok(HandoffResult { outcome: outcome.to_string(), note: None })
     }

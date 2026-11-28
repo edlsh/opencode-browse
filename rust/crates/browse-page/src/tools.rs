@@ -523,7 +523,19 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
             }
             actions::wait_editable(&c.page, &resolved, timeout, force).await?;
             let text = field.value.clone().unwrap_or_default();
-            let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+            let mut state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+            if state.as_str() == Some("needsinput")
+                && c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true)
+            {
+                // Cross-origin OOPIF inputs (and some custom widgets) can ignore programmatic element.focus()
+                // until a real click shifts browser focus into their frame. Click once to focus, then re-run fill.
+                let opts = PointerOptions { timeout: timeout.min(Duration::from_secs(2)), force, position: None, hit_test: !force, enabled: true };
+                if let Ok((_, at)) = actions::locate(&c.page, &c.tab_state, input, &field.spec, opts).await
+                    && input.click(at, "left", 1).await.is_ok()
+                {
+                    state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+                }
+            }
             match state.as_str() {
                 Some("needsinput") => {
                     // Input goes to whatever has focus: make sure that is the field.
@@ -774,6 +786,8 @@ async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
 async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let c = open(&ctx, &args).await?;
     let spec = Spec::from_args(&args);
+    let point = actions::point_arg(&args);
+    let at_pointer = bool_arg(&args, "atPointer");
     let dx = args.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
     let dy = args.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0);
     let to = str_arg(&args, "to").map(str::to_string);
@@ -816,12 +830,17 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 let arg = element.as_ref().map(|r| Arg::Element(r.element.clone())).unwrap_or(Arg::Value(Value::Null));
                 c.page.call_value(&frame, "scrollTo", vec![arg, v(edge)], false).await?;
             } else if dx != 0.0 || dy != 0.0 {
-                let at = match &spec {
-                    Some(spec) => {
+                let explicit_point = match &spec {
+                    Some(_) => None,
+                    None => point.or_else(|| if at_pointer { input.pointer() } else { None }),
+                };
+                let at = match (&spec, explicit_point) {
+                    (Some(spec), _) => {
                         let (_, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { timeout, force: false, position: None, hit_test: false, enabled: false }).await?;
                         at
                     }
-                    None => {
+                    (None, Some(at)) => at,
+                    (None, None) => {
                         // A page-level scroll goes over the page's own scroller, not a nested scrollable area the
                         // pointer happens to be over.
                         let point = c.page.call_value(&main, "pageScrollPoint", vec![], false).await.unwrap_or(Value::Null);
@@ -837,7 +856,8 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 input.wheel(at, dx, dy).await?;
                 let moved = settle_scroll(&read, &start).await?;
                 // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
-                // once, when nothing moved but there was room to.
+                // once, when nothing moved but there was room to. Skip when scrolling at explicit pointer coordinates,
+                // which may target a nested scroll container without moving the document's own scroll offset.
                 let room = if dy > 0.0 {
                     start["y"].as_f64().unwrap_or(0.0) + start["clientHeight"].as_f64().unwrap_or(0.0) < start["height"].as_f64().unwrap_or(0.0) - 2.0
                 } else if dy < 0.0 {
@@ -847,7 +867,7 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 } else {
                     start["x"].as_f64().unwrap_or(0.0) > 0.0
                 };
-                if moved["x"] == start["x"] && moved["y"] == start["y"] && room {
+                if explicit_point.is_none() && moved["x"] == start["x"] && moved["y"] == start["y"] && room {
                     input.wheel_direct(at, dx, dy).await?;
                 }
             } else if let Some(resolved) = &element {
@@ -1699,6 +1719,9 @@ const SCROLL: &str = "Scroll with the mouse wheel by deltaX/deltaY pixels (over 
 fn scroll_schema() -> Value {
     object(
         target_props(props(json!({
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "atPointer": { "type": "boolean" },
             "deltaX": { "type": "number" },
             "deltaY": { "type": "number", "description": "Positive scrolls down." },
             "to": { "type": "string", "enum": ["top", "bottom", "left", "right"] },

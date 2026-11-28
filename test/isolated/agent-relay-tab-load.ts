@@ -235,3 +235,74 @@ test("Page.navigate to about:blank with a fragment is sent as about:blank; other
     debuggerApi.sendCommand = realSend
   }
 })
+
+test("protected_ui detach keeps handoff status alive across navigation and restores card on ready", async () => {
+  status = "complete"
+  const created = await stub.chrome.tabs.create({ url: "https://login.example/", active: false })
+  const tabId = created.id!
+  await answerFor(command("debugger.attach", { tabId }))
+  await answerFor(
+    command("pageStatus.set", {
+      tabId,
+      status: { state: "waiting", owner: "session", handoffId: "h-1", message: "Finish sign in" },
+    }),
+  )
+
+  const debuggerApi = (stub.chrome as unknown as {
+    debugger: {
+      attach: (target: unknown, version: string) => Promise<void>
+      onDetach: { emit: (...args: unknown[]) => void }
+    }
+  }).debugger
+  const scriptingApi = (stub.chrome as unknown as {
+    scripting: { executeScript: (injection: { target: { tabId: number }; files: string[] }) => Promise<unknown> }
+  }).scripting
+  const tabsApi = stub.chrome.tabs as unknown as {
+    onUpdated: { emit: (...args: unknown[]) => void }
+    sendMessage: (id: number, message: unknown) => Promise<unknown>
+  }
+
+  const realAttach = debuggerApi.attach
+  const realExec = scriptingApi.executeScript
+  const realSendMsg = tabsApi.sendMessage
+  const injected: number[] = []
+  const pageMessages: Array<{ tabId: number; message: unknown }> = []
+  debuggerApi.attach = async () => {
+    throw new Error("Cannot access a chrome-extension:// URL of different extension")
+  }
+  scriptingApi.executeScript = async (injection) => {
+    injected.push(injection.target.tabId)
+    return []
+  }
+  tabsApi.sendMessage = async (id, message) => {
+    pageMessages.push({ tabId: id, message })
+    return undefined
+  }
+  try {
+    // Chrome detaches the debugger while a password manager popup is open; tab still exists.
+    debuggerApi.onDetach.emit({ tabId }, "target_closed")
+    await until(() => socket().received.some((m) => m.method === "debugger.detached" && (m.params as { tabId?: number })?.tabId === tabId))
+
+    // Tab remains tracked and navigating during handoff still re-injects content.js.
+    expect(relay.state().tabs.some((t) => t.tabId === tabId && t.status?.state === "waiting")).toBe(true)
+    tabsApi.onUpdated.emit(tabId, { status: "complete" }, { id: tabId })
+    await until(() => injected.includes(tabId))
+
+    // When the re-injected content script signals page-status.ready, the card is restored immediately.
+    const beforeCount = pageMessages.length
+    relay.runtimeMessage({ action: "page-status.ready" }, { tab: { id: tabId } as chrome.tabs.Tab }, () => {})
+    await until(() => pageMessages.length > beforeCount)
+    expect(pageMessages.at(-1)).toEqual({
+      tabId,
+      message: { action: "page-status.set", status: { state: "waiting", owner: "session", handoffId: "h-1", message: "Finish sign in" } },
+    })
+
+    // If the relay later drops the detached tab, action.setAttached(false) forgets it cleanly.
+    await answerFor(command("action.setAttached", { tabId, attached: false }))
+    expect(relay.state().tabs.some((t) => t.tabId === tabId)).toBe(false)
+  } finally {
+    debuggerApi.attach = realAttach
+    scriptingApi.executeScript = realExec
+    tabsApi.sendMessage = realSendMsg
+  }
+})

@@ -166,6 +166,246 @@
   globalThis.require = (name) => unavailable(`require(${JSON.stringify(name)})`, "there are no Node modules; use the browse globals (page, files, browse.*)")
   globalThis.structuredClone = (value) => JSON.parse(JSON.stringify(value))
 
+  // ---------------------------------------------------------------- URL and URLSearchParams (QuickJS has no Web APIs)
+
+  const encodeQuery = (value) => encodeURIComponent(String(value)).replace(/%20/g, "+").replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase())
+  const decodeQuery = (value) => {
+    const s = String(value).replace(/\+/g, " ")
+    try { return decodeURIComponent(s) } catch { return s }
+  }
+  const DEFAULT_PORTS = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21" }
+  const SPECIAL_SCHEMES = new Set(["http:", "https:", "ws:", "wss:", "ftp:", "file:"])
+  const urlOnChange = Symbol("urlOnChange")
+
+  class URLSearchParams {
+    constructor(init = "") {
+      this._list = []
+      this[urlOnChange] = null
+      if (init instanceof URLSearchParams) {
+        for (const [k, v] of init._list) this._list.push([k, v])
+      } else if (typeof init === "string") {
+        this._parse(init)
+      } else if (init && typeof init[Symbol.iterator] === "function") {
+        for (const entry of init) {
+          if (!entry || typeof entry[Symbol.iterator] !== "function") throw new TypeError("URLSearchParams entry must be a [name, value] pair")
+          const pair = Array.from(entry)
+          if (pair.length !== 2) throw new TypeError("URLSearchParams entry must have exactly 2 items")
+          this._list.push([String(pair[0]), String(pair[1])])
+        }
+      } else if (init && typeof init === "object") {
+        for (const [k, v] of Object.entries(init)) this._list.push([String(k), String(v)])
+      }
+    }
+    _parse(raw) {
+      this._list = []
+      const text = raw.startsWith("?") ? raw.slice(1) : raw
+      if (!text) return
+      for (const part of text.split("&")) {
+        if (part === "") continue
+        const eq = part.indexOf("=")
+        if (eq === -1) this._list.push([decodeQuery(part), ""])
+        else this._list.push([decodeQuery(part.slice(0, eq)), decodeQuery(part.slice(eq + 1))])
+      }
+    }
+    _changed() { if (this[urlOnChange]) this[urlOnChange]() }
+    get size() { return this._list.length }
+    append(name, value) { this._list.push([String(name), String(value)]); this._changed() }
+    delete(name, value) {
+      const k = String(name), hasVal = value !== undefined, v = hasVal ? String(value) : undefined
+      this._list = this._list.filter(([ek, ev]) => ek !== k || (hasVal && ev !== v))
+      this._changed()
+    }
+    get(name) { const k = String(name); const found = this._list.find(([ek]) => ek === k); return found ? found[1] : null }
+    getAll(name) { const k = String(name); return this._list.filter(([ek]) => ek === k).map(([, ev]) => ev) }
+    has(name, value) {
+      const k = String(name), hasVal = value !== undefined, v = hasVal ? String(value) : undefined
+      return this._list.some(([ek, ev]) => ek === k && (!hasVal || ev === v))
+    }
+    set(name, value) {
+      const k = String(name), v = String(value)
+      let placed = false
+      const next = []
+      for (const pair of this._list) {
+        if (pair[0] === k) {
+          if (!placed) { next.push([k, v]); placed = true }
+        } else next.push(pair)
+      }
+      if (!placed) next.push([k, v])
+      this._list = next
+      this._changed()
+    }
+    sort() { this._list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this._changed() }
+    entries() { return this._list.map(([k, v]) => [k, v])[Symbol.iterator]() }
+    keys() { return this._list.map(([k]) => k)[Symbol.iterator]() }
+    values() { return this._list.map(([, v]) => v)[Symbol.iterator]() }
+    forEach(callback, thisArg) { for (const [k, v] of this._list) callback.call(thisArg, v, k, this) }
+    [Symbol.iterator]() { return this.entries() }
+    toString() { return this._list.map(([k, v]) => `${encodeQuery(k)}=${encodeQuery(v)}`).join("&") }
+  }
+
+  function normalizePath(path) {
+    const out = []
+    const absolute = path.startsWith("/")
+    const trailing = path.endsWith("/") || path.endsWith("/.") || path.endsWith("/..") || path === "." || path === ".."
+    for (const seg of path.split("/")) {
+      if (seg === "" || seg === ".") continue
+      if (seg === "..") { if (out.length) out.pop() }
+      else out.push(seg)
+    }
+    let result = (absolute ? "/" : "") + out.join("/")
+    if (trailing && !result.endsWith("/")) result += "/"
+    return result || (absolute ? "/" : "")
+  }
+
+  function parseAuthority(authority, protocol) {
+    let username = "", password = "", hostPort = authority
+    const at = authority.lastIndexOf("@")
+    if (at !== -1) {
+      const creds = authority.slice(0, at)
+      hostPort = authority.slice(at + 1)
+      const colon = creds.indexOf(":")
+      if (colon === -1) username = creds
+      else { username = creds.slice(0, colon); password = creds.slice(colon + 1) }
+    }
+    let hostname = hostPort, port = ""
+    if (hostPort.startsWith("[")) {
+      const end = hostPort.indexOf("]")
+      if (end === -1) throw new TypeError("Invalid URL")
+      hostname = hostPort.slice(0, end + 1).toLowerCase()
+      const rest = hostPort.slice(end + 1)
+      if (rest.startsWith(":")) port = rest.slice(1)
+      else if (rest !== "") throw new TypeError("Invalid URL")
+    } else {
+      const colon = hostPort.lastIndexOf(":")
+      if (colon !== -1) { hostname = hostPort.slice(0, colon); port = hostPort.slice(colon + 1) }
+      hostname = hostname.toLowerCase()
+    }
+    if (port !== "") {
+      if (!/^\d+$/.test(port) || Number(port) > 65535) throw new TypeError("Invalid URL")
+      port = String(Number(port))
+      if (DEFAULT_PORTS[protocol] === port) port = ""
+    }
+    if (SPECIAL_SCHEMES.has(protocol) && protocol !== "file:" && !hostname) throw new TypeError("Invalid URL")
+    return { username, password, hostname, port }
+  }
+
+  function parseUrlParts(raw, base) {
+    const input = String(raw).trim()
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s.exec(input)
+    if (schemeMatch) {
+      const protocol = schemeMatch[1].toLowerCase() + ":"
+      let rest = schemeMatch[2]
+      let hash = ""
+      const hashIdx = rest.indexOf("#")
+      if (hashIdx !== -1) { hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx) }
+      let search = ""
+      const qIdx = rest.indexOf("?")
+      if (qIdx !== -1) { search = rest.slice(qIdx); rest = rest.slice(0, qIdx) }
+      if (rest.startsWith("//")) {
+        const afterSlashes = rest.slice(2)
+        const slashIdx = afterSlashes.indexOf("/")
+        const authority = slashIdx === -1 ? afterSlashes : afterSlashes.slice(0, slashIdx)
+        const rawPath = slashIdx === -1 ? (SPECIAL_SCHEMES.has(protocol) ? "/" : "") : afterSlashes.slice(slashIdx)
+        const { username, password, hostname, port } = parseAuthority(authority, protocol)
+        const pathname = SPECIAL_SCHEMES.has(protocol) ? normalizePath(rawPath || "/") : rawPath
+        return { protocol, username, password, hostname, port, pathname, search, hash, hasAuthority: true }
+      }
+      if (SPECIAL_SCHEMES.has(protocol) && protocol !== "file:") throw new TypeError("Invalid URL")
+      return { protocol, username: "", password: "", hostname: "", port: "", pathname: rest, search, hash, hasAuthority: false }
+    }
+    if (base === undefined) throw new TypeError(`Invalid URL: ${input}`)
+    const b = base instanceof URL ? base : new URL(base)
+    if (!input) return parseUrlParts(b.href)
+    if (input.startsWith("//")) return parseUrlParts(`${b.protocol}${input}`)
+    let rest = input
+    let hash = ""
+    const hashIdx = rest.indexOf("#")
+    if (hashIdx !== -1) { hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx) }
+    let search = ""
+    const qIdx = rest.indexOf("?")
+    if (qIdx !== -1) { search = rest.slice(qIdx); rest = rest.slice(0, qIdx) }
+    let pathname
+    if (rest === "") {
+      pathname = b.pathname
+      if (!search) search = b.search
+    } else if (rest.startsWith("/")) {
+      pathname = normalizePath(rest)
+    } else {
+      const dir = b.pathname.slice(0, b.pathname.lastIndexOf("/") + 1) || "/"
+      pathname = normalizePath(dir + rest)
+    }
+    return {
+      protocol: b.protocol,
+      username: b.username,
+      password: b.password,
+      hostname: b.hostname,
+      port: b.port,
+      pathname,
+      search,
+      hash,
+      hasAuthority: b._hasAuthority,
+    }
+  }
+
+  class URL {
+    constructor(input, base) {
+      this._searchParams = new URLSearchParams()
+      this._searchParams[urlOnChange] = () => {
+        const s = this._searchParams.toString()
+        this._search = s ? `?${s}` : ""
+      }
+      this._apply(parseUrlParts(input, base))
+    }
+    _apply(parts) {
+      this._protocol = parts.protocol
+      this._username = parts.username
+      this._password = parts.password
+      this._hostname = parts.hostname
+      this._port = parts.port
+      this._pathname = parts.pathname
+      this._search = parts.search === "?" ? "" : parts.search
+      this._hash = parts.hash === "#" ? "" : parts.hash
+      this._hasAuthority = parts.hasAuthority
+      this._searchParams._parse(this._search)
+    }
+    get protocol() { return this._protocol }
+    set protocol(v) { const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):?$/.exec(String(v)); if (m) { this._protocol = m[1].toLowerCase() + ":"; if (DEFAULT_PORTS[this._protocol] === this._port) this._port = "" } }
+    get username() { return this._username }
+    set username(v) { this._username = String(v) }
+    get password() { return this._password }
+    set password(v) { this._password = String(v) }
+    get hostname() { return this._hostname }
+    set hostname(v) { const { hostname } = parseAuthority(String(v), this._protocol); this._hostname = hostname }
+    get port() { return this._port }
+    set port(v) {
+      const s = String(v)
+      if (!s) { this._port = ""; return }
+      if (/^\d+$/.test(s) && Number(s) <= 65535) this._port = DEFAULT_PORTS[this._protocol] === String(Number(s)) ? "" : String(Number(s))
+    }
+    get host() { return this._port ? `${this._hostname}:${this._port}` : this._hostname }
+    set host(v) { const { hostname, port } = parseAuthority(String(v), this._protocol); this._hostname = hostname; this._port = port }
+    get origin() { return SPECIAL_SCHEMES.has(this._protocol) && this._protocol !== "file:" ? `${this._protocol}//${this.host}` : "null" }
+    get pathname() { return this._pathname }
+    set pathname(v) { const s = String(v); this._pathname = this._hasAuthority ? normalizePath(s.startsWith("/") ? s : "/" + s) : s }
+    get search() { return this._search }
+    set search(v) { const s = String(v); this._search = !s || s === "?" ? "" : (s.startsWith("?") ? s : `?${s}`); this._searchParams._parse(this._search) }
+    get searchParams() { return this._searchParams }
+    get hash() { return this._hash }
+    set hash(v) { const s = String(v); this._hash = !s || s === "#" ? "" : (s.startsWith("#") ? s : `#${s}`) }
+    get href() {
+      const auth = this._username || this._password ? `${this._username}${this._password ? `:${this._password}` : ""}@` : ""
+      const authority = this._hasAuthority ? `//${auth}${this.host}` : ""
+      return `${this._protocol}${authority}${this._pathname}${this._search}${this._hash}`
+    }
+    set href(v) { this._apply(parseUrlParts(v)) }
+    toString() { return this.href }
+    toJSON() { return this.href }
+    static canParse(input, base) { try { new URL(input, base); return true } catch { return false } }
+    static parse(input, base) { try { return new URL(input, base) } catch { return null } }
+  }
+  if (typeof globalThis.URLSearchParams === "undefined") globalThis.URLSearchParams = URLSearchParams
+  if (typeof globalThis.URL === "undefined") globalThis.URL = URL
+
   // ---------------------------------------------------------------- selectors
 
   const escapeAttribute = (value, exact) => `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"${exact ? "s" : "i"}`
@@ -601,11 +841,14 @@
     up(key) { unsupported(`keyboard.up(${JSON.stringify(key)})`, 'press a combination instead: keyboard.press("Shift+ArrowDown")') }
   }
   class Mouse {
-    constructor(page) { this._page = page }
-    click(x, y, options = {}) { return tool("click", this._page._args({ x, y, button: options.button, clickCount: options.clickCount })) }
+    constructor(page) { this._page = page; this._pos = undefined }
+    click(x, y, options = {}) { this._pos = { x, y }; return tool("click", this._page._args({ x, y, button: options.button, clickCount: options.clickCount })) }
     dblclick(x, y, options = {}) { return this.click(x, y, { ...options, clickCount: 2 }) }
-    move(x, y) { return tool("hover", this._page._args({ x, y })) }
-    wheel(deltaX, deltaY) { return tool("scroll", this._page._args({ deltaX, deltaY })) }
+    move(x, y) { this._pos = { x, y }; return tool("hover", this._page._args({ x, y })) }
+    wheel(deltaX, deltaY) {
+      const coords = this._pos ? { x: this._pos.x, y: this._pos.y } : { atPointer: true }
+      return tool("scroll", this._page._args({ ...coords, deltaX, deltaY }))
+    }
     down() { unsupported("mouse.down()", "use locator.dragTo(), page.dragAndDrop() or browse.drag({ from, to })") }
     up() { unsupported("mouse.up()", "use locator.dragTo(), page.dragAndDrop() or browse.drag({ from, to })") }
   }
@@ -792,6 +1035,8 @@
         if (ArrayBuffer.isView(v)) return Array.from(v.slice(0, 1000))
         if (v instanceof Map) { const o = {}; for (const [k, x] of v) { const w = walk(x, depth + 1); if (w !== undefined) o[String(k)] = w } return o }
         if (v instanceof Date) return v.toISOString()
+        if (v instanceof URL) return v.href
+        if (v instanceof URLSearchParams) return v.toString()
         if (v instanceof Error) return { name: v.name, message: v.message }
         if (v instanceof Response) return v.toJSON()
         const proto = Object.getPrototypeOf(v)

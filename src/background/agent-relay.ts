@@ -46,6 +46,7 @@ import { installPopupAdoption } from "./agent-relay/popups"
 import { DebuggerHub } from "./debugger-hub"
 import { DebuggingBarNotice } from "./debugging-bar-notice"
 import { HandoffNotice } from "./handoff-notice"
+import { PageScripts } from "./page-scripts"
 import { TabCleanup } from "./tab-cleanup"
 import { ToolbarNotice } from "./toolbar-notice"
 
@@ -318,6 +319,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     relayTabs,
     notify,
     forget,
+    preserveOnDetach: (tabId) => pageStatuses.get(tabId)?.state === "waiting",
     send,
   })
 
@@ -583,6 +585,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     return state === "waiting" || state === "running"
   })
   AgentGroups.keepOpenWhile((tabId) => pageStatuses.get(tabId)?.state === "waiting")
+  PageScripts.watch((tabId) => relayTabs.has(tabId) || pageStatuses.has(tabId))
   const tabRemoved = (tabId: number) => {
     canceledAgentTabs.delete(tabId)
     closedWhileRestoring?.add(tabId)
@@ -687,7 +690,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       if (!isJsonObject(message)) return undefined
       const tabId = sender.tab?.id
       if (message.action === "page-status.ready") {
-        if (typeof tabId === "number" && relayTabs.has(tabId)) {
+        if (typeof tabId === "number" && (relayTabs.has(tabId) || pageStatuses.has(tabId))) {
           const page = pageStatuses.get(tabId)
           if (page)
             void chrome.tabs

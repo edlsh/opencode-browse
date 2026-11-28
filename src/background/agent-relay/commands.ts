@@ -212,7 +212,11 @@ export function createRelayCommands(deps: {
       case "action.setAttached": {
         const tabId = number(params, "tabId")
         if (params?.attached === true) deps.badges.set(tabId, { text: "ON", title: ATTACHED_TITLE })
-        if (params?.attached !== true) deps.badges.delete(tabId)
+        if (params?.attached !== true) {
+          deps.badges.delete(tabId)
+          // When the relay drops a tab whose debugger was already detached (e.g. reattach gave up), forget it here too.
+          if (!DebuggerHub.attachedTabs().includes(tabId)) deps.forget(tabId)
+        }
         deps.badgesChanged()
         return {}
       }

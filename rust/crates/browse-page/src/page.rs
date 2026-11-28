@@ -1082,6 +1082,8 @@ impl Shared {
         let s = Some(session.as_str());
         let _ = cdp.send("Page.enable", json!({}), s).await;
         let _ = cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), s).await;
+        // Keep cross-origin OOPIF frames focused alongside the root frame so programmatic focus() works in fill().
+        let _ = cdp.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), s).await;
         let tree = cdp.send("Page.getFrameTree", json!({}), s).await;
         let _ = cdp.send("Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), s).await;
         if waiting {
@@ -1134,5 +1136,47 @@ mod tests {
         assert!(is_fragment_change("https://a.example/x#a", "https://a.example/x#b"));
         assert!(!is_fragment_change("https://a.example/x", "https://a.example/y#top"));
         assert!(!is_fragment_change("https://a.example/x#a", "https://a.example/x"));
+    }
+
+    #[tokio::test]
+    async fn attach_child_enables_focus_emulation_on_oopif_session() {
+        use std::sync::Mutex as StdMutex;
+        struct FakeCdp {
+            calls: StdMutex<Vec<(Option<String>, String, Value)>>,
+            tx: broadcast::Sender<CdpEvent>,
+        }
+        #[async_trait::async_trait]
+        impl Cdp for FakeCdp {
+            async fn send(&self, method: &str, params: Value, session_id: Option<&str>) -> std::result::Result<Value, CdpError> {
+                self.calls.lock().unwrap().push((session_id.map(str::to_string), method.to_string(), params));
+                Ok(match method {
+                    "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": session_id.unwrap_or("MAIN"), "url": "https://frame.test/" } } }),
+                    _ => json!({}),
+                })
+            }
+            fn events(&self) -> broadcast::Receiver<CdpEvent> {
+                self.tx.subscribe()
+            }
+        }
+        let (tx, _) = broadcast::channel(16);
+        let fake = Arc::new(FakeCdp { calls: StdMutex::new(Vec::new()), tx: tx.clone() });
+        let _page = TabPage::attach(1, fake.clone()).await.unwrap();
+        tx.send(CdpEvent {
+            method: "Target.attachedToTarget".into(),
+            params: json!({
+                "sessionId": "CHILD-1",
+                "targetInfo": { "targetId": "CHILD-1", "type": "iframe", "url": "https://child.test/", "parentFrameId": "MAIN" },
+                "waitingForDebugger": false,
+            }),
+            session_id: None,
+        })
+        .unwrap();
+        for _ in 0..50 {
+            if fake.calls.lock().unwrap().iter().any(|(s, m, p)| s.as_deref() == Some("CHILD-1") && m == "Emulation.setFocusEmulationEnabled" && p["enabled"] == true) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected Emulation.setFocusEmulationEnabled on child OOPIF session: {:?}", fake.calls.lock().unwrap());
     }
 }

@@ -128,11 +128,12 @@ impl Relay {
         if !attach.already_attached {
             self.ext_tab(tab, "debugger.attach", json!({})).await?;
         }
-        self.debugger(tab, None, "Page.enable", json!({}), limit).await?;
-        if let Err(RpcError::Timeout(message)) = self.debugger(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false }), limit).await {
+        self.debugger_raw(tab, None, "Page.enable", json!({}), limit).await?;
+        let focused = self.st().tab_busy(tab);
+        if let Err(RpcError::Timeout(message)) = self.debugger_raw(tab, None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": focused }), limit).await {
             bail!(message);
         }
-        let info = self.debugger(tab, None, "Target.getTargetInfo", json!({}), limit).await?;
+        let info = self.debugger_raw(tab, None, "Target.getTargetInfo", json!({}), limit).await?;
         let (target_id, _, url, title) = target_info(&info).context("Target.getTargetInfo did not return targetInfo")?;
         if attach.expect_target.as_ref().is_some_and(|expected| *expected != target_id) {
             if !attach.already_attached {
@@ -160,22 +161,38 @@ impl Relay {
             owner = Owner::User;
             options = TabOptions::default();
         }
-        self.debugger(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
+        self.debugger_raw(tab, None, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), limit).await?;
         let keep_open = options.keep_open;
         {
             let mut st = self.st();
             let previous = st.tabs.remove(&tab);
             if let Some(previous) = &previous
                 && previous.target_id != target_id
+                && !previous.detached
                 && let Some(mut handoff) = st.handoffs.remove(&tab)
             {
                 handoff.done.take().map(|done| done.send("closed"));
             }
             let kept_chosen = previous.as_ref().and_then(|t| t.chosen.clone());
-            // The same page attached again (a renewed debugger) keeps its event stream, CDP handle and state.
-            let (events, cdp, state, busy_keys, warnings) = match previous.filter(|p| p.target_id == target_id) {
-                Some(previous) => (previous.events, previous.cdp, previous.state, previous.busy_keys, previous.warnings),
-                None => (broadcast::channel(EVENT_BUFFER).0, None, state.unwrap_or_default(), HashSet::new(), Vec::new()),
+            let attach_lock = previous.as_ref().map(|t| t.attach_lock.clone()).unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
+            // A renewed attachment on the same target keeps its event stream and state; recovering from a detach
+            // drops the cached TabCdp handle so browse-page rebuilds its isolated worlds and child OOPIF sessions.
+            let (events, cdp, state, busy_keys, warnings) = match previous {
+                Some(previous) if previous.target_id == target_id => (
+                    previous.events,
+                    if previous.detached { None } else { previous.cdp },
+                    previous.state,
+                    previous.busy_keys,
+                    previous.warnings,
+                ),
+                Some(previous) if previous.detached => (
+                    broadcast::channel(EVENT_BUFFER).0,
+                    None,
+                    previous.state,
+                    previous.busy_keys,
+                    previous.warnings,
+                ),
+                _ => (broadcast::channel(EVENT_BUFFER).0, None, state.unwrap_or_default(), HashSet::new(), Vec::new()),
             };
             st.tabs.insert(
                 tab,
@@ -201,13 +218,15 @@ impl Relay {
                     main_frame: Some(target_id.clone()),
                     last_used: Instant::now(),
                     last_used_at: crate::util::now_iso(),
-                    focused: false,
+                    focused,
                     fresh_popup: attach.fresh_popup,
                     blanking: 0,
                     protected_ui: false,
                     unattachable: false,
                     closing: false,
                     protected_frames: HashSet::new(),
+                    detached: false,
+                    attach_lock,
                     child_frames: HashSet::new(),
                     cdp,
                 },
@@ -743,18 +762,39 @@ impl Relay {
                     rlog!("debugger.renewed", tabId = tab);
                     let mut attach = again;
                     attach.already_attached = true;
-                    if self.setup_tab(attach).await.is_err() {
-                        self.remove_tab(tab, Release { update_extension: true, ..Release::default() }, "renew-failed");
+                    match self.setup_tab(attach).await {
+                        Ok(_) => return,
+                        Err(error) => {
+                            let message = error.to_string();
+                            let recoverable = crate::relay::protected_ui_error(&message)
+                                || message == crate::relay::protected_ui_message(tab)
+                                || crate::relay::not_attached_error(&message);
+                            if !recoverable {
+                                self.remove_tab(tab, Release { update_extension: true, ..Release::default() }, "renew-failed");
+                                return;
+                            }
+                        }
                     }
-                    return;
+                }
+                {
+                    let mut st = self.st();
+                    let Some(entry) = st.tabs.get_mut(&tab) else { return };
+                    entry.detached = true;
+                    entry.focused = false;
+                    entry.children.clear();
+                    entry.suppressed.clear();
                 }
                 // Chrome detaches for many reasons that leave the page in place (another extension's popup in it, a
-                // PDF viewer): keep the tab while it answers, or blocks browse only for that popup.
+                // PDF viewer): probe briefly in case the debugger stayed attached, otherwise actively reattach.
                 for delay in [50u64, 100, 150] {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
-                    match self.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(INVENTORY_TIMEOUT)).await {
+                    match self.debugger_raw(tab, None, "Target.getTargetInfo", json!({}), Some(INVENTORY_TIMEOUT)).await {
                         Ok(_) => return,
+                        Err(RpcError::Remote(message)) if crate::relay::not_attached_error(&message) => break,
                         Err(RpcError::Remote(message)) if message == crate::relay::protected_ui_message(tab) => {
+                            if let Some(entry) = self.st().tabs.get_mut(&tab) {
+                                entry.detached = false;
+                            }
                             rlog!("debugger.detached.kept", tabId = tab, reason = "protected-ui");
                             return;
                         }
@@ -763,9 +803,7 @@ impl Relay {
                         Err(_) => {}
                     }
                 }
-                let mut attach = again;
-                attach.expect_target = self.st().tabs.get(&tab).map(|t| t.target_id.clone());
-                self.reattach(attach).await;
+                self.reattach(tab).await;
             }
             "canceled_by_user" => {
                 self.stop_calls(tab, "The user dismissed the browser's debugging bar, which detached browse from their tabs, so this was stopped. Ask the user how to continue.");
@@ -775,45 +813,135 @@ impl Relay {
         }
     }
 
-    /// Attaches a tab Chrome detached from again, for the same owner. While another extension's popup blocks it,
-    /// the tab stays (marked blocked) and attaching is retried until the popup goes or the tab does.
-    async fn reattach(self: &Arc<Self>, mut attach: Attach) {
-        let tab = attach.tab;
-        let deadline = Instant::now() + Duration::from_secs(10 * 60);
+    /// Ensures a detached tab has its debugger attached again before a command runs. Serialized per tab via
+    /// `attach_lock` so concurrent callers share one attempt instead of racing on `debugger.attach`.
+    pub async fn ensure_attached(self: &Arc<Self>, tab: i64) -> Result<(), RpcError> {
+        let attach_lock = {
+            let st = self.st();
+            let Some(entry) = st.tabs.get(&tab).filter(|t| !t.closing) else {
+                return Err(RpcError::Closed(format!("Target closed: tab {tab} no longer exists")));
+            };
+            if !entry.detached {
+                return Ok(());
+            }
+            entry.attach_lock.clone()
+        };
+        let _guard = attach_lock.lock().await;
+        let (attach, was_protected, was_unattachable, url) = {
+            let st = self.st();
+            let Some(entry) = st.tabs.get(&tab).filter(|t| !t.closing) else {
+                return Err(RpcError::Closed(format!("Target closed: tab {tab} no longer exists")));
+            };
+            if !entry.detached {
+                return Ok(());
+            }
+            (Attach::again(entry), entry.protected_ui, entry.unattachable, entry.url.clone())
+        };
+        let first = self.setup_tab(attach.clone()).await;
+        let outcome = match first {
+            Ok(_) => Ok(()),
+            Err(error) if error.to_string().to_lowercase().contains("already attached") => {
+                let mut retry = attach;
+                retry.already_attached = true;
+                self.setup_tab(retry).await.map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(()) => {
+                rlog!("debugger.reattached", tabId = tab);
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if crate::relay::missing_tab(&message) {
+                    self.forget_missing_tab(tab, "debugger.attach");
+                    return Err(RpcError::Remote(message));
+                }
+                let protected = crate::relay::protected_ui_error(&message)
+                    || message == crate::relay::protected_ui_message(tab)
+                    || (crate::relay::not_attached_error(&message) && was_protected);
+                let unattachable = crate::relay::unattachable_error(&message)
+                    || message.starts_with(&format!("Tab {tab} is stuck on a Chrome error page"))
+                    || (crate::relay::not_attached_error(&message) && was_unattachable);
+                if let Some(entry) = self.st().tabs.get_mut(&tab) {
+                    entry.detached = true;
+                    if unattachable {
+                        if !std::mem::replace(&mut entry.unattachable, true) {
+                            rlog!("tab.unattachable", tabId = tab, method = "debugger.attach", url = short_url(&entry.url));
+                        }
+                    } else if protected && !std::mem::replace(&mut entry.protected_ui, true) {
+                        rlog!("tab.protected_ui", tabId = tab, blocked = true, method = "debugger.attach");
+                    }
+                }
+                if protected {
+                    Err(RpcError::Remote(crate::relay::protected_ui_message(tab)))
+                } else if unattachable {
+                    Err(RpcError::Remote(crate::relay::unattachable_message(tab, &url)))
+                } else {
+                    Err(RpcError::Remote(message))
+                }
+            }
+        }
+    }
+
+    /// Reattaches a detached tab, retrying briefly when another extension's popup is still dismissing (e.g. right
+    /// after the user clicks Continue on a handoff).
+    pub async fn ensure_attached_with_retry(self: &Arc<Self>, tab: i64, delays_ms: &[u64]) -> Result<(), RpcError> {
+        let mut last = self.ensure_attached(tab).await;
+        for &delay in delays_ms {
+            match &last {
+                Ok(()) => return Ok(()),
+                Err(RpcError::Remote(message))
+                    if *message == crate::relay::protected_ui_message(tab)
+                        || crate::relay::protected_ui_error(message)
+                        || crate::relay::not_attached_error(message) => {}
+                Err(_) => break,
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if !self.st().tabs.contains_key(&tab) {
+                break;
+            }
+            last = self.ensure_attached(tab).await;
+        }
+        last
+    }
+
+    /// Attaches a tab Chrome detached from again, for the same owner. While another extension's popup blocks it (or a
+    /// handoff is waiting on the user), the tab stays and attaching is retried until the popup goes or the tab does.
+    async fn reattach(self: &Arc<Self>, tab: i64) {
+        let mut deadline = Instant::now() + Duration::from_secs(10 * 60);
         loop {
-            let error = match self.setup_tab(attach.clone()).await {
-                Ok(_) => {
-                    rlog!("debugger.reattached", tabId = tab);
+            let waiting_handoff = {
+                let st = self.st();
+                let Some(entry) = st.tabs.get(&tab) else { return };
+                if entry.closing || !entry.detached {
                     return;
                 }
-                Err(error) => error.to_string(),
+                // Let the user finish with password managers during a handoff without fighting over the debugger;
+                // run_handoff reattaches immediately once they click Continue.
+                st.handoff_for_tab(tab).is_some()
             };
-            // The message the relay makes of it comes from a command after the attach, which went through.
-            if error == crate::relay::protected_ui_message(tab) || error.starts_with(&format!("Tab {tab} is stuck on a Chrome error page")) {
-                attach.already_attached = true;
-            }
-            if error.contains("already attached") && !attach.already_attached {
-                attach.already_attached = true;
+            if waiting_handoff {
+                deadline = Instant::now() + Duration::from_secs(10 * 60);
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
-            let unattachable = crate::relay::unattachable_error(&error);
-            let unattachable = unattachable || error.starts_with(&format!("Tab {tab} is stuck on a Chrome error page"));
-            let blocked = unattachable || crate::relay::protected_ui_error(&error) || error == crate::relay::protected_ui_message(tab);
+            let error = match self.ensure_attached(tab).await {
+                Ok(()) => return,
+                Err(error) => error.to_string(),
+            };
+            if !self.st().tabs.contains_key(&tab) {
+                return;
+            }
+            let blocked = error == crate::relay::protected_ui_message(tab)
+                || crate::relay::protected_ui_error(&error)
+                || crate::relay::unattachable_error(&error)
+                || error.starts_with(&format!("Tab {tab} is stuck on a Chrome error page"));
             if !blocked || Instant::now() >= deadline {
                 rlog!("debugger.reattach_failed", tabId = tab, error = error);
                 self.remove_tab(tab, Release { update_extension: true, gone: true, ..Release::default() }, "debugger-detached");
                 return;
-            }
-            {
-                let mut st = self.st();
-                let Some(entry) = st.tabs.get_mut(&tab) else { return };
-                if unattachable {
-                    if !std::mem::replace(&mut entry.unattachable, true) {
-                        rlog!("tab.unattachable", tabId = tab, method = "debugger.attach", url = short_url(&entry.url));
-                    }
-                } else if !std::mem::replace(&mut entry.protected_ui, true) {
-                    rlog!("tab.protected_ui", tabId = tab, blocked = true, method = "debugger.attach");
-                }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
             if !self.st().tabs.contains_key(&tab) {
@@ -874,6 +1002,9 @@ impl Relay {
                     }
                     entry.suppressed.remove(&child);
                     let target_id = info.get("targetId").and_then(Value::as_str).unwrap_or("").to_string();
+                    if kind == "iframe" && entry.focused {
+                        follow_up.push((Some(child.clone()), "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })));
+                    }
                     entry.children.insert(child, crate::relay::Child { target_id, kind, url });
                 }
                 "Target.detachedFromTarget" => {
@@ -906,11 +1037,26 @@ impl Relay {
                         && let Some(url) = frame.get("url").and_then(Value::as_str) {
                             entry.url = url.to_string();
                             entry.main_frame = frame.get("id").and_then(Value::as_str).map(str::to_string).or(entry.main_frame.take());
+                            entry.child_frames.clear();
+                            entry.protected_frames.clear();
+                            if std::mem::replace(&mut entry.protected_ui, false) {
+                                rlog!("tab.protected_ui", tabId = tab, blocked = false);
+                            }
                             committed = Some(url.to_string());
                             if entry.focused {
                                 follow_up.push((None, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })));
                             }
                         }
+                }
+                "Page.frameNavigated" => {
+                    let frame = &event_params["frame"];
+                    if let Some(child) = &source
+                        && frame.get("parentId").is_none()
+                        && entry.focused
+                        && entry.children.get(child).is_some_and(|c| c.kind == "iframe")
+                    {
+                        follow_up.push((Some(child.clone()), "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })));
+                    }
                 }
                 "Page.navigatedWithinDocument" if root => {
                     let frame = event_params.get("frameId").and_then(Value::as_str);

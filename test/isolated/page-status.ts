@@ -380,4 +380,18 @@ describe("retop", () => {
     document.dispatchEvent({ type: "toggle", target: new HTMLElement("DIV"), newState: "open" })
     expect(element.hidden).toBe(0)
   })
+
+  test("shows a toolbar fallback hint while fullscreen makes the popover inert, and clears it on exit", () => {
+    waitFor()
+    const note = card().getElementById("inert-note")!
+    expect(note.dataset.visible).toBeUndefined()
+    document.fullscreenElement = new HTMLElement("VIDEO")
+    document.dispatchEvent({ type: "fullscreenchange", target: document.fullscreenElement })
+    expect(note.dataset.visible).toBe("true")
+    expect(note.textContent).toContain("toolbar button")
+    document.fullscreenElement = null
+    document.dispatchEvent({ type: "fullscreenchange", target: document })
+    expect(note.dataset.visible).toBeUndefined()
+    expect(note.textContent).toBe("")
+  })
 })

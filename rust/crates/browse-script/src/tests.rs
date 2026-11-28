@@ -57,6 +57,7 @@ impl Tool for Fake {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
                 ToolOutput::text(json!({ "outcome": "continued" }).to_string())
             }
+            "hover" | "scroll" => ToolOutput::text(args.to_string()),
             _ => ToolOutput::text(""),
         })
     }
@@ -67,7 +68,7 @@ fn context() -> ToolContext {
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "hover", "scroll"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -183,4 +184,48 @@ async fn handoff_pauses_the_timeout() {
     let (text, output) = run_in(&context(), json!({ "code": "await browse.handoff({ ms: 600 }); return 'after'", "timeoutMs": 300 })).await;
     assert!(!output.is_error, "{text}");
     assert!(text.starts_with("after") && text.contains("1 handoff"), "{text}");
+}
+
+#[tokio::test]
+async fn url_and_search_params_globals_work() {
+    let parsed = ok(r#"
+        const u = new URL('/path/../items?a=1&b=two+words#sec', 'https://Example.COM:443/base/index.html');
+        u.searchParams.append('c', '3');
+        u.searchParams.set('a', '10');
+        return { href: u.href, origin: u.origin, pathname: u.pathname, b: u.searchParams.get('b'), keys: [...u.searchParams.keys()], can: URL.canParse('https://a.test'), bad: URL.canParse('not a url') };
+    "#).await;
+    let v: Value = serde_json::from_str(&parsed).unwrap();
+    assert_eq!(v["href"], "https://example.com/items?a=10&b=two+words&c=3#sec");
+    assert_eq!(v["origin"], "https://example.com");
+    assert_eq!(v["pathname"], "/items");
+    assert_eq!(v["b"], "two words");
+    assert_eq!(v["keys"], json!(["a", "b", "c"]));
+    assert_eq!(v["can"], true);
+    assert_eq!(v["bad"], false);
+    let invalid = err("new URL('not-a-valid-url')").await;
+    assert!(invalid.contains("TypeError") && invalid.contains("Invalid URL"), "{invalid}");
+}
+
+#[tokio::test]
+async fn mouse_wheel_forwards_prior_mouse_move_coordinates() {
+    let (text, output) = run_in(&context(), json!({
+        "tab": 7,
+        "code": "await page.mouse.move(123, 456); return await page.mouse.wheel(0, 300);"
+    })).await;
+    assert!(!output.is_error, "{text}");
+    let body = text.split("\n\n").nth(1).unwrap();
+    let v: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["x"], 123);
+    assert_eq!(v["y"], 456);
+    assert_eq!(v["deltaY"], 300);
+
+    let (text2, output2) = run_in(&context(), json!({
+        "tab": 7,
+        "code": "return await page.mouse.wheel(0, 200);"
+    })).await;
+    assert!(!output2.is_error, "{text2}");
+    let body2 = text2.split("\n\n").nth(1).unwrap();
+    let v2: Value = serde_json::from_str(body2).unwrap();
+    assert_eq!(v2["atPointer"], true);
+    assert_eq!(v2["deltaY"], 200);
 }
