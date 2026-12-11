@@ -91,9 +91,15 @@
     },
     // Remembers the element behind each ref of a snapshot (weakly, in this world only, invisible to the page), so a
     // ref keeps meaning that element even when a lookalike is inserted before it.
-    rememberRefs(refs) {
-      this.refElements = new Map()
+    rememberRefs(refs, merge) {
+      const kept = new Map()
+      for (const [id, ref] of merge ? this.refElements ?? [] : []) {
+        // Keep disconnected WeakRefs too so refResolve still sees the original element was replaced.
+        if (ref.deref()) kept.set(id, ref)
+      }
+      this.refElements = kept
       for (const ref of refs) {
+        this.refElements.delete(ref.id)
         try {
           const { matches } = this.refMatches(ref.role, ref.name, ref.selector)
           if (matches.length === 1) this.refElements.set(ref.id, new WeakRef(matches[0]))

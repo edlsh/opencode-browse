@@ -327,6 +327,7 @@ impl Tool for StatusTool {
             "nextStep": extension.get("nextStep"),
             "relay": {
                 "version": relay.version,
+                "capabilities": { "snapshotFindBeforeLimit": true },
                 "endpoint": format!("http://127.0.0.1:{}", relay.port),
                 "instanceId": relay.instance_id,
                 "startedAt": relay.started_at,

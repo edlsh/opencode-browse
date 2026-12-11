@@ -239,6 +239,7 @@ fn mcp_speaks_both_eras_and_shares_tabs_across_connections() {
     assert!(listed.get("resultType").is_none(), "an initialize connection keeps the older result shape: {listed}");
     let status = legacy.request("tools/call", json!({ "name": "status", "arguments": {} }));
     assert_ne!(status["isError"], true, "{status}");
+    assert_eq!(text(&status)["relay"]["capabilities"]["snapshotFindBeforeLimit"], true);
 
     // (b) A 2026-07-28 client probes with server/discover and never initializes.
     let mut modern = Mcp::start(&home, port);

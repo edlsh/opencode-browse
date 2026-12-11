@@ -150,6 +150,12 @@ pub struct Handoff {
     pub done: Option<oneshot::Sender<&'static str>>,
 }
 
+impl Handoff {
+    pub fn info(&self) -> browse_core::HandoffInfo {
+        browse_core::HandoffInfo { started_at: self.started_at.clone() }
+    }
+}
+
 #[derive(Default)]
 pub struct Presented {
     pub dirty: bool,

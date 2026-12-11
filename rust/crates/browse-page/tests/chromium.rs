@@ -23,6 +23,22 @@ fn ref_of(snapshot: &str, needle: &str) -> String {
     line[start..].split([']', ' ']).next().unwrap().to_string()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_find_reaches_late_and_framed_controls() {
+    let h = harness!(false);
+    let buttons = (0..250).map(|i| format!("<button>Item {i}</button>")).collect::<String>();
+    h.server.page("/panel", "<button onclick=\"parent.document.title='framed'\">Frame target</button>");
+    let url = h.server.page("/long", &format!("<!doctype html><title>Inventory</title>{buttons}<button onclick=\"document.title='late'\">Late target</button><iframe title='Panel' src='/panel'></iframe>"));
+    h.ok("navigate", json!({ "url": url })).await;
+    let ordinary = h.ok("snapshot", json!({ "maxItems": 200 })).await;
+    assert!(!ordinary.contains("Late target"));
+    for (needle, title) in [("Late target", "late"), ("Frame target", "framed")] {
+        let found = h.ok("snapshot", json!({ "find": needle, "maxItems": 1, "context": 0 })).await;
+        h.json("click", json!({ "ref": ref_of(&found, needle) })).await;
+        assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, format!("\"{title}\""));
+    }
+}
+
 const FORM: &str = r#"<!doctype html><html><head><title>Form</title></head><body>
 <main>
 <h1>Sign up</h1>
