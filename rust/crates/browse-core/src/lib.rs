@@ -131,8 +131,16 @@ pub struct TabInfo {
     /// A call is running in the tab (or it is being opened for one).
     #[serde(default)]
     pub busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffInfo>,
     #[serde(flatten)]
     pub options: TabOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffInfo {
+    #[serde(rename = "startedAt")]
+    pub started_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

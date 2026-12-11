@@ -110,6 +110,7 @@ export type SnapshotCaptureSettings = {
   readonly expandNavigation?: boolean
   readonly depth: number
   readonly interactive: boolean
+  readonly findAll?: boolean
   readonly maxCandidates: number
   readonly maxItems: number
   readonly rootSelector: string | undefined

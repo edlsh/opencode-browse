@@ -1687,6 +1687,38 @@ async fn chosen_ids_are_unique_across_two_browsers_and_new_takes_the_browser_opt
     assert_eq!(second_seen.commands("tabs.create").len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_handoff_is_listed_and_clears_after() {
+    let (h, _seen, _events) = connected("profile-handoff-listing", 310).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let waiting = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let quiet = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let call = {
+        let relay = relay.clone();
+        tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "finish the checkout", "tab": waiting, "timeoutSeconds": 30 })).await })
+    };
+    eventually("the handoff", || relay.st().handoffs.contains_key(&waiting)).await;
+
+    let entry = |listed: &Value, tab: i64| listed["tabs"].as_array().unwrap().iter().find(|t| t["tab"] == tab).cloned().unwrap();
+    let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
+    let on = entry(&listed, waiting);
+    assert!(on["handoff"]["startedAt"].as_str().is_some_and(|time| time.ends_with('Z')), "ISO 8601 UTC like lastUsed: {on}");
+    assert_eq!(on["busy"], true, "{on}");
+    assert!(entry(&listed, quiet).get("handoff").is_none(), "a tab with no handoff says nothing about one: {listed}");
+
+    // `status` lists the same shape from the same state.
+    let status = text(&serde_json::to_value(tool(&relay, "status", json!({})).await).unwrap());
+    assert_eq!(entry(&status, waiting)["handoff"], on["handoff"], "{status}");
+    assert!(entry(&status, quiet).get("handoff").is_none(), "{status}");
+
+    // It clears with the handoff, not by being copied into the listing.
+    relay.finish_handoff(waiting, "continued");
+    tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+    let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
+    assert!(entry(&listed, waiting).get("handoff").is_none(), "the handoff finished: {listed}");
+}
+
 #[tokio::test]
 async fn protected_ui_real_detach_recovers_on_next_call_and_on_handoff_continue() {
     let urls = TargetUrls::default();
