@@ -306,3 +306,71 @@ test("protected_ui detach keeps handoff status alive across navigation and resto
     tabsApi.sendMessage = realSendMsg
   }
 })
+
+test("sendCommand surgically evicts inline autofill menus while preserving passkey modals unless evict:true", async () => {
+  status = "complete"
+  const created = await stub.chrome.tabs.create({ url: "https://concur.example/report", active: false })
+  const tabId = created.id!
+  await answerFor(command("debugger.attach", { tabId }))
+  await answerFor(command("pageStatus.set", { tabId, status: { state: "running", owner: "session" } }))
+
+  const debuggerApi = (stub.chrome as unknown as {
+    debugger: {
+      sendCommand: (target: unknown, method: string, params?: unknown) => Promise<unknown>
+    }
+  }).debugger
+  const tabsApi = stub.chrome.tabs as unknown as {
+    sendMessage: (id: number, message: unknown) => Promise<unknown>
+  }
+  const realSend = debuggerApi.sendCommand
+  const realSendMsg = tabsApi.sendMessage
+  const evictCalls: Array<{ mode?: string }> = []
+  let blocked = true
+  let modeBehavior: "menu-only" | "passkey-modal" = "menu-only"
+
+  debuggerApi.sendCommand = async (_target, method) => {
+    if (blocked) throw new Error("Cannot access a chrome-extension:// URL of different extension")
+    return { ok: method }
+  }
+  tabsApi.sendMessage = async (_id, message) => {
+    const msg = message as { action?: string; mode?: string }
+    if (msg.action !== "evict-extension-frames") return undefined
+    evictCalls.push({ mode: msg.mode })
+    if (modeBehavior === "menu-only") {
+      blocked = false
+      return { removed: 1, preserved: false }
+    }
+    if (msg.mode === "all") {
+      blocked = false
+      return { removed: 1, preserved: false }
+    }
+    return { removed: 0, preserved: true }
+  }
+
+  try {
+    // 1. Inline autofill menu only: sendCommand auto-evicts with mode "autofill-menu" and succeeds transparently.
+    const res1 = await answerFor(command("debugger.sendCommand", { tabId, method: "Runtime.evaluate", params: { expression: "1" } }))
+    expect(res1).toEqual({ ok: "Runtime.evaluate" })
+    expect(evictCalls).toEqual([{ mode: "autofill-menu" }])
+
+    // 2. Passkey modal open: passive sendCommand preserves it and returns Chrome's error.
+    blocked = true
+    modeBehavior = "passkey-modal"
+    evictCalls.length = 0
+    const blockedId = command("debugger.sendCommand", { tabId, method: "Runtime.evaluate", params: { expression: "1" } })
+    await until(() => replyFor(blockedId) !== undefined)
+    expect(replyFor(blockedId)?.error).toMatch(/different extension/i)
+    expect(evictCalls).toEqual([{ mode: "autofill-menu" }])
+
+    // 3. Explicit evict: true (e.g. press Escape): evicts with mode "all" and succeeds.
+    evictCalls.length = 0
+    const res3 = await answerFor(
+      command("debugger.sendCommand", { tabId, method: "Input.dispatchKeyEvent", params: { type: "keyDown", key: "Escape" }, evict: true }),
+    )
+    expect(res3).toEqual({ ok: "Input.dispatchKeyEvent" })
+    expect(evictCalls).toEqual([{ mode: "all" }])
+  } finally {
+    debuggerApi.sendCommand = realSend
+    tabsApi.sendMessage = realSendMsg
+  }
+})

@@ -388,6 +388,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       update = notice
     },
     sendCommand: debuggerOps.sendCommand,
+    evictForeignFrames: debuggerOps.evictForeignFrames,
     group: grouping.group,
     ungroup: grouping.ungroup,
     consumeCanceledUngroup,

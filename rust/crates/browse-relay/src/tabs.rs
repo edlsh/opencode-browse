@@ -52,6 +52,8 @@ pub struct Attach {
     /// Recovering a live tab after a debugger detach or renewal: resets the cached TabCdp handle and keeps state/handoffs
     /// even if a cross-origin navigation swapped `targetId`.
     pub recovering: bool,
+    /// Explicit relay authorization to evict blocking foreign extension frames before attaching (press Escape / fill / type).
+    pub evict: bool,
     pub timeout: Duration,
 }
 
@@ -72,6 +74,7 @@ impl Attach {
             fresh_popup: false,
             expect_target: None,
             recovering: false,
+            evict: false,
             timeout: ATTACH_TIMEOUT,
         }
     }
@@ -131,7 +134,8 @@ impl Relay {
         let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
         let limit = Some(attach.timeout);
         if !attach.already_attached {
-            self.ext_tab(tab, "debugger.attach", json!({})).await?;
+            let params = if attach.evict { json!({ "evict": true }) } else { json!({}) };
+            self.ext_tab(tab, "debugger.attach", params).await?;
         }
         self.debugger_raw(tab, None, "Page.enable", json!({}), limit).await?;
         let focused = self.st().tab_busy(tab);
@@ -848,7 +852,9 @@ impl Relay {
             if !entry.detached {
                 return Ok(());
             }
-            (Attach::again(entry), entry.protected_ui, entry.unattachable, entry.url.clone())
+            let mut attach = Attach::again(entry);
+            attach.evict = browse_core::protected_ui_eviction_allowed(tab) && !st.handoffs.contains_key(&tab) && !entry.options.read_only;
+            (attach, entry.protected_ui, entry.unattachable, entry.url.clone())
         };
         let first = self.setup_tab(attach.clone()).await;
         let outcome = match first {

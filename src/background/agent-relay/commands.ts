@@ -7,6 +7,7 @@ import {
   type PageStatus,
 } from "../../agent-relay/protocol"
 import type { AgentRelayUpdate, RelayAutoUpdate, RelayOverrides } from "../../shared/protocol"
+import type { EvictMode, EvictResult } from "./debugger"
 import { AgentGroups } from "./groups"
 import { AgentWindow } from "./window"
 import { DebuggerHub } from "../debugger-hub"
@@ -19,6 +20,7 @@ import {
   ATTACHED_TITLE,
   MAX_MESSAGE,
   number,
+  PROTECTED_UI_ERROR,
   relayAutoUpdate,
   serialize,
   sessionName,
@@ -74,6 +76,7 @@ export function createRelayCommands(deps: {
   }) => void
   readonly setUpdateNotice: (notice: AgentRelayUpdate | undefined) => void
   readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
+  readonly evictForeignFrames: (tabId: number, mode: EvictMode) => Promise<EvictResult>
   readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
   readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
   /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
@@ -127,8 +130,27 @@ export function createRelayCommands(deps: {
         TabCleanup.touch(tabId)
         // A click's attach comes back here; a failure is told to the user instead of only returned to the relay.
         const clicked = ToolbarNotice.take(tabId)
+        const waiting = deps.pageStatuses.get(tabId)?.state === "waiting"
         try {
-          await DebuggerHub.attach(tabId)
+          if (params?.evict === true && !waiting) {
+            await deps.evictForeignFrames(tabId, "all")
+            await sleep(45)
+          }
+          try {
+            await DebuggerHub.attach(tabId)
+          } catch (error) {
+            if (params?.evict !== true && !waiting && PROTECTED_UI_ERROR.test(text(error))) {
+              const evicted = await deps.evictForeignFrames(tabId, "autofill-menu")
+              if (evicted.removed > 0) {
+                await sleep(45)
+                await DebuggerHub.attach(tabId)
+              } else {
+                throw error
+              }
+            } else {
+              throw error
+            }
+          }
         } catch (error) {
           if (clicked) void ToolbarNotice.failed(tabId, error)
           throw error

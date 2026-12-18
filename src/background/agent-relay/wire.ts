@@ -74,6 +74,10 @@ export function retryDelay(attempt: number, opened: boolean, random = Math.rando
 export const STABLE_AFTER = 5_000
 /** CDP commands are frequent; only slow or failed ones go to the log. */
 export const SLOW_CDP = 2_000
+/** Chrome refuses CDP commands/attach while another extension's frame (e.g. password manager popup) is in the tab. */
+export const PROTECTED_UI_ERROR = /Cannot access a chrome-extension:\/\/ URL of different extension/i
+export const NOT_ATTACHED = /Debugger is not attached to the tab/i
+export const FOREIGN_FRAME = /Cannot access a chrome-extension:\/\/ URL|Debugger is not attached to the tab/i
 export const ATTACHED_TITLE = "browse · Agents can use this tab. Click to stop."
 
 export const CLOSE_CODES: Record<number, string> = {

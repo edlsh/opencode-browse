@@ -628,6 +628,9 @@ impl Relay {
         if let Some(session) = session {
             wire["sessionId"] = session.into();
         }
+        if self.evict_authorized(tab) {
+            wire["evict"] = true.into();
+        }
         let result = match timeout {
             Some(limit) => match tokio::time::timeout(limit, link.call("debugger.sendCommand", wire, None)).await {
                 Ok(result) => result,
@@ -766,6 +769,14 @@ impl Relay {
     pub fn note_activity(&self) {
         self.st().last_activity = Instant::now();
     }
+
+    pub(crate) fn evict_authorized(&self, tab: i64) -> bool {
+        if !browse_core::protected_ui_eviction_allowed(tab) {
+            return false;
+        }
+        let st = self.st();
+        !st.handoffs.contains_key(&tab) && st.tabs.get(&tab).is_some_and(|entry| !entry.closing && !entry.options.read_only)
+    }
 }
 
 /// "No tab with given id 7." from chrome.debugger, "No tab with id: 7." from chrome.tabs.
@@ -785,7 +796,7 @@ pub fn protected_ui_error(message: &str) -> bool {
 
 pub fn protected_ui_message(tab: i64) -> String {
     format!(
-        "Another extension's popup (a password manager, maybe) is covering the page in tab {tab}, and Chrome blocks browse from the tab while it's open. Ask the user to finish or dismiss it in the browser (or use the handoff tool), then retry. The tab is still yours."
+        "Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab {tab}, and Chrome blocks browse from the tab while it's open. Use the handoff tool if the user needs to complete it (such as a passkey or sign-in), or press Escape to dismiss an unwanted popup, then retry. The tab is still yours."
     )
 }
 

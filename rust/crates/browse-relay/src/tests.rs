@@ -1826,3 +1826,46 @@ async fn focus_emulation_propagates_to_child_iframe_sessions() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn protected_ui_eviction_flag_requires_task_authorization_and_never_runs_during_handoff() {
+    let urls = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-evict-auth", 535, urls.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = browser.cdp(tab).await.unwrap();
+
+    // Ordinary command does NOT pass evict: true.
+    let _ = cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
+    let ordinary = seen.cdp("Runtime.evaluate").pop().unwrap();
+    assert!(ordinary["params"].get("evict").is_none(), "ordinary call must not authorize full eviction: {ordinary}");
+
+    // Authorized command passes evict: true on sendCommand, and on debugger.attach after a detach.
+    let _ = browse_core::with_protected_ui_eviction(tab, cdp.send("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": "Escape" }), None))
+        .await
+        .unwrap();
+    let esc = seen.cdp("Input.dispatchKeyEvent").pop().unwrap();
+    assert_eq!(esc["params"]["evict"], true, "authorized call must set evict: true: {esc}");
+
+    urls.lock().unwrap().detached.insert(tab);
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed" } })).unwrap();
+    eventually("tab marked detached", || relay.st().tabs.get(&tab).is_some_and(|t| t.detached)).await;
+    urls.lock().unwrap().detached.remove(&tab);
+    let attaches_before = seen.commands("debugger.attach").len();
+    let _ = browse_core::with_protected_ui_eviction(tab, cdp.send("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": "Escape" }), None))
+        .await
+        .unwrap();
+    let latest_attach = seen.commands("debugger.attach").into_iter().skip(attaches_before).last().unwrap();
+    assert_eq!(latest_attach["params"]["evict"], true, "authorized reattach must set evict: true: {latest_attach}");
+
+    // During an active handoff, evict_authorized returns false even inside with_protected_ui_eviction.
+    let handoff_relay = relay.clone();
+    let waiter = tokio::spawn(async move { handoff_relay.run_handoff(tab, "Passkey", Duration::from_secs(5)).await });
+    eventually("handoff started", || relay.st().handoffs.contains_key(&tab)).await;
+    let allowed = browse_core::with_protected_ui_eviction(tab, async { relay.evict_authorized(tab) }).await;
+    assert!(!allowed, "eviction must never be authorized while a handoff is waiting");
+    let handoff_id = relay.st().handoffs.get(&tab).unwrap().id.clone();
+    events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
+    let _ = waiter.await.unwrap().unwrap();
+}

@@ -22,8 +22,12 @@ class FakeEventTarget {
 }
 
 class Node extends FakeEventTarget {
+  readonly nodeType: number = 0
   parent: Node | undefined
   readonly children: Node[] = []
+  get childNodes(): Node[] {
+    return this.children
+  }
   get isConnected(): boolean {
     return this instanceof Document || (this.parent?.isConnected ?? false)
   }
@@ -49,13 +53,17 @@ class Node extends FakeEventTarget {
   }
 }
 
+const closedShadows = new WeakMap<Element, ShadowRoot>()
+
 class Element extends Node {
+  override readonly nodeType = 1
   private readonly attributes = new Map<string, string>()
   readonly dataset: Record<string, string> = {}
   textContent = ""
   title = ""
   disabled = false
   id = ""
+  className = ""
   shadowRoot: ShadowRoot | null = null
   popoverOpen = false
   /** Open as a modal dialog (:modal). */
@@ -103,8 +111,9 @@ class Element extends Node {
     this.dispatchEvent({ type: "toggle", newState: "closed" })
   }
   attachShadow({ mode }: { mode: string }) {
-    const shadow = new ShadowRoot(mode)
+    const shadow = new ShadowRoot(mode, this)
     this.shadowRoot = mode === "open" ? shadow : null
+    if (mode === "closed") closedShadows.set(this, shadow)
     shadows.push(shadow)
     return shadow
   }
@@ -116,8 +125,9 @@ class HTMLDialogElement extends HTMLElement {
 }
 
 class ShadowRoot extends Node {
+  override readonly nodeType = 11
   private readonly byId = new Map<string, Element>()
-  constructor(readonly mode: string) {
+  constructor(readonly mode: string, readonly host: Element) {
     super()
   }
   set innerHTML(html: string) {
@@ -135,6 +145,7 @@ class ShadowRoot extends Node {
 }
 
 class Document extends Node {
+  override readonly nodeType = 9
   readonly documentElement = new HTMLElement("HTML")
   fullscreenElement: Element | null = null
   constructor() {
@@ -176,6 +187,9 @@ const document = new Document()
 Object.assign(globalThis, { document, Element, HTMLElement, HTMLDialogElement, ShadowRoot, Document, MutationObserver, location: new URL("https://bank.example/login") })
 
 const stub = installChrome()
+;(stub.chrome as unknown as { dom: { openOrClosedShadowRoot: (el: Element) => ShadowRoot | null } }).dom = {
+  openOrClosedShadowRoot: (el: Element) => el.shadowRoot ?? closedShadows.get(el) ?? null,
+}
 const sent: Array<Record<string, unknown>> = []
 let failSend = false
 ;(stub.chrome.runtime as { sendMessage: unknown }).sendMessage = async (message: Record<string, unknown>) => {
@@ -188,7 +202,13 @@ Object.defineProperty(performance, "now", { value: () => now, configurable: true
 
 await import("../../src/content/page-status")
 
-const tell = (message: unknown) => (chrome.runtime.onMessage as unknown as StubEvent).emit(message, {}, () => {})
+const tell = (message: unknown) => {
+  let reply: unknown
+  ;(chrome.runtime.onMessage as unknown as StubEvent).emit(message, {}, (value: unknown) => {
+    reply = value
+  })
+  return reply
+}
 let handoff = 0
 function waitFor(message = "Sign in") {
   const handoffId = `handoff-${++handoff}`
@@ -422,6 +442,56 @@ describe("retop", () => {
     } finally {
       delete doc.querySelector
       dialog.remove()
+    }
+  })
+
+  test("autofill-menu eviction removes com-1password-menu while leaving com-1password-button and preserving modals/handoff", () => {
+    const buttonHost = document.createElement("com-1password-button")
+    buttonHost.attachShadow({ mode: "closed" }).append(document.createElement("div"))
+    const menuHost = document.createElement("com-1password-menu")
+    const menuShadow = menuHost.attachShadow({ mode: "closed" })
+    const menuFrame = document.createElement("iframe")
+    menuFrame.setAttribute("src", "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/inline/menu/menu.html?token=1")
+    menuShadow.append(menuFrame)
+    const modalHost = document.createElement("com-1password-modal")
+    const modalShadow = modalHost.attachShadow({ mode: "closed" })
+    const modalFrame = document.createElement("iframe")
+    modalFrame.setAttribute("src", "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/inline/modal/modal.html#passkey")
+    modalShadow.append(modalFrame)
+    try {
+      tell({ action: "page-status.set", status: { state: "running", owner: "session" } })
+      document.documentElement.append(buttonHost)
+      document.documentElement.append(menuHost)
+
+      // Only inline autofill menu present: removes menu host cleanly while keeping the inlay icon and inner iframe intact.
+      expect(tell({ action: "evict-extension-frames", mode: "autofill-menu" })).toEqual({ removed: 1, preserved: false })
+      expect(menuHost.isConnected).toBe(false)
+      expect(menuFrame.parent).toBe(menuShadow)
+      expect(buttonHost.isConnected).toBe(true)
+
+      // When a passkey/auth modal is open alongside a menu, autofill-menu mode preserves everything untouched.
+      document.documentElement.append(menuHost)
+      document.documentElement.append(modalHost)
+      expect(tell({ action: "evict-extension-frames", mode: "autofill-menu" })).toEqual({ removed: 0, preserved: true })
+      expect(menuHost.isConnected).toBe(true)
+      expect(modalHost.isConnected).toBe(true)
+
+      // During a handoff, even explicit mode: "all" refuses to evict anything.
+      waitFor("Approve passkey")
+      expect(tell({ action: "evict-extension-frames", mode: "all" })).toEqual({ removed: 0, preserved: true })
+      expect(menuHost.isConnected).toBe(true)
+      expect(modalHost.isConnected).toBe(true)
+
+      // Once running again, explicit mode: "all" (press Escape) removes both overlay hosts cleanly.
+      tell({ action: "page-status.set", status: { state: "running", owner: "session" } })
+      expect(tell({ action: "evict-extension-frames", mode: "all" })).toEqual({ removed: 2, preserved: false })
+      expect(menuHost.isConnected).toBe(false)
+      expect(modalHost.isConnected).toBe(false)
+      expect(buttonHost.isConnected).toBe(true)
+    } finally {
+      buttonHost.remove()
+      menuHost.remove()
+      modalHost.remove()
     }
   })
 })

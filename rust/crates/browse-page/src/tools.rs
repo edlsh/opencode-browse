@@ -522,47 +522,51 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 bail!("{} is not a checkbox; pass value instead of checked", label);
             }
             actions::wait_editable(&c.page, &resolved, timeout, force).await?;
-            let text = field.value.clone().unwrap_or_default();
-            let mut state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
-            if state.as_str() == Some("needsinput")
-                && c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true)
-            {
-                // Cross-origin OOPIF inputs (and some custom widgets) can ignore programmatic element.focus()
-                // until a real click shifts browser focus into their frame. Click once to focus, then re-run fill.
-                let opts = PointerOptions { timeout: timeout.min(Duration::from_secs(2)), force, position: None, hit_test: !force, enabled: true };
-                if let Ok((_, at)) = actions::locate(&c.page, &c.tab_state, input, &field.spec, opts).await
-                    && input.click(at, "left", 1).await.is_ok()
+            // Target resolved unblocked: any foreign extension UI opening during field focus/input is an autofill popup.
+            browse_core::with_protected_ui_eviction(c.page.tab(), async {
+                let text = field.value.clone().unwrap_or_default();
+                let mut state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+                if state.as_str() == Some("needsinput")
+                    && c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true)
                 {
-                    state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
-                }
-            }
-            match state.as_str() {
-                Some("needsinput") => {
-                    // Input goes to whatever has focus: make sure that is the field.
-                    if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-                        bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
-                    }
-                    if text.is_empty() {
-                        input.press("Delete").await?;
-                    } else {
-                        input.insert_text(&text).await?;
+                    // Cross-origin OOPIF inputs (and some custom widgets) can ignore programmatic element.focus()
+                    // until a real click shifts browser focus into their frame. Click once to focus, then re-run fill.
+                    let opts = PointerOptions { timeout: timeout.min(Duration::from_secs(2)), force, position: None, hit_test: !force, enabled: true };
+                    if let Ok((_, at)) = actions::locate(&c.page, &c.tab_state, input, &field.spec, opts).await
+                        && input.click(at, "left", 1).await.is_ok()
+                    {
+                        state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
                     }
                 }
-                Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
-                _ => {}
-            }
-            let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
-            if secret {
-                return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
-            }
-            Ok(json!({ "target": label, "value": truncate(&text, 80) }))
+                match state.as_str() {
+                    Some("needsinput") => {
+                        // Input goes to whatever has focus: make sure that is the field.
+                        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                            bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
+                        }
+                        if text.is_empty() {
+                            input.press("Delete").await?;
+                        } else {
+                            input.insert_text(&text).await?;
+                        }
+                    }
+                    Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
+                    _ => {}
+                }
+                let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                if secret {
+                    return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
+                }
+                Ok(json!({ "target": label, "value": truncate(&text, 80) }))
+            })
+            .await
         }
     }
 }
 
 // type / press
 
-async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value) -> Result<Option<Value>> {
+async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value, arm_after_resolve: bool) -> Result<Option<Value>> {
     let Some(spec) = Spec::from_args(args) else { return Ok(None) };
     let timeout = timeout_arg(args, ACTION_TIMEOUT_MS);
     if input.human() {
@@ -573,32 +577,46 @@ async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value) -> Result<Op
         }
         let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
         let was_focused = c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true);
-        input.click(at, "left", 1).await?;
-        let label = target_label(&spec, &resolved.label);
-        // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
-        if !was_focused && args.get("position").is_none() {
-            c.page.call_element(&resolved.element, "caretToEnd", vec![], true).await?;
-        }
-        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-            // The click didn't focus it (a custom widget, or the click landed on a non-focusable part): focus it.
-            c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
-            if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-                bail!("{} did not take focus (it may be disabled or not focusable), so no keys were sent", label);
+        let finish = async {
+            input.click(at, "left", 1).await?;
+            let label = target_label(&spec, &resolved.label);
+            // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
+            if !was_focused && args.get("position").is_none() {
+                c.page.call_element(&resolved.element, "caretToEnd", vec![], true).await?;
             }
-        }
-        return Ok(Some(label));
+            if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                // The click didn't focus it (a custom widget, or the click landed on a non-focusable part): focus it.
+                c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+                if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                    bail!("{} did not take focus (it may be disabled or not focusable), so no keys were sent", label);
+                }
+            }
+            Ok(Some(label))
+        };
+        return if arm_after_resolve {
+            browse_core::with_protected_ui_eviction(c.page.tab(), finish).await
+        } else {
+            finish.await
+        };
     }
     let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&spec, &resolved.label);
-    let focused = c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
-    if focused.as_str() == Some("error:notconnected") {
-        bail!("{} was removed from the page", label);
+    let finish = async {
+        let focused = c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+        if focused.as_str() == Some("error:notconnected") {
+            bail!("{} was removed from the page", label);
+        }
+        // Keys go to whatever has focus: make sure that is the target.
+        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+            bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
+        }
+        Ok(Some(label))
+    };
+    if arm_after_resolve {
+        browse_core::with_protected_ui_eviction(c.page.tab(), finish).await
+    } else {
+        finish.await
     }
-    // Keys go to whatever has focus: make sure that is the target.
-    if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-        bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
-    }
-    Ok(Some(label))
 }
 
 async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
@@ -609,10 +627,15 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     run_action(&c, AfterOptions::default(), move |c, input| {
         Box::pin(async move {
             let mut out = Map::new();
-            if let Some(target) = focus_target(c, input, &args).await? {
-                out.insert("target".into(), target);
+            if Spec::from_args(&args).is_some() {
+                if let Some(target) = focus_target(c, input, &args, true).await? {
+                    out.insert("target".into(), target);
+                }
+            } else {
+                // Probe without eviction first so a bare type cannot dismiss a pre-existing passkey/auth modal.
+                let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
-            input.type_text(&text, delay).await?;
+            browse_core::with_protected_ui_eviction(c.page.tab(), input.type_text(&text, delay)).await?;
             if submit {
                 input.press("Enter").await?;
             }
@@ -624,29 +647,40 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
 }
 
 async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
-    let c = open_input(&ctx, &args, "press").await?;
     let keys: Vec<String> = match args.get("key") {
         Some(Value::String(key)) => vec![key.clone()],
         Some(Value::Array(keys)) => keys.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
         _ => bail!("press needs a key, like \"Enter\", \"Control+A\" or [\"Tab\", \"Tab\", \"Enter\"]"),
     };
-    let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
-    run_action(&c, AfterOptions::default(), move |c, input| {
-        Box::pin(async move {
-            let mut out = Map::new();
-            if let Some(target) = focus_target(c, input, &args).await? {
-                out.insert("target".into(), target);
-            }
-            for _ in 0..count {
-                for key in &keys {
-                    input.press(key).await?;
+    let tab = browse_core::require_tab(&args)?;
+    let is_escape = keys.iter().any(|k| matches!(k.as_str(), "Escape" | "Esc"));
+    let body = async move {
+        let c = open_input(&ctx, &args, "press").await?;
+        let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
+        run_action(&c, AfterOptions::default(), move |c, input| {
+            Box::pin(async move {
+                let mut out = Map::new();
+                if let Some(target) = focus_target(c, input, &args, false).await? {
+                    out.insert("target".into(), target);
                 }
-            }
-            out.insert("pressed".into(), json!(keys));
-            Ok(out)
+                for _ in 0..count {
+                    for key in &keys {
+                        input.press(key).await?;
+                    }
+                }
+                out.insert("pressed".into(), json!(keys));
+                Ok(out)
+            })
         })
-    })
-    .await
+        .await
+    };
+    // Escape / Esc is the explicit agent gesture to dismiss an unwanted extension popup; arm before open_input
+    // so initial page attachment can also evict if the popup was already open.
+    if is_escape {
+        browse_core::with_protected_ui_eviction(tab, body).await
+    } else {
+        body.await
+    }
 }
 
 // select
