@@ -259,7 +259,15 @@ impl<'a> Input<'a> {
         }
         let page = self.page.clone();
         let method_owned = method.to_string();
-        let task = tokio::spawn(async move { page.send_raw(&method_owned, params, None).await });
+        let evict = browse_core::protected_ui_eviction_allowed(page.tab());
+        let task = tokio::spawn(async move {
+            let fut = page.send_raw(&method_owned, params, None);
+            if evict {
+                browse_core::with_protected_ui_eviction(page.tab(), fut).await
+            } else {
+                fut.await
+            }
+        });
         let bounded = self.bounded;
         let held = async move {
             if bounded {
@@ -289,7 +297,15 @@ impl<'a> Input<'a> {
         let started = std::time::Instant::now();
         let page = self.page.clone();
         let method = method.to_string();
-        let task = tokio::spawn(async move { page.send_raw(&method, params, None).await });
+        let evict = browse_core::protected_ui_eviction_allowed(page.tab());
+        let task = tokio::spawn(async move {
+            let fut = page.send_raw(&method, params, None);
+            if evict {
+                browse_core::with_protected_ui_eviction(page.tab(), fut).await
+            } else {
+                fut.await
+            }
+        });
         let gap = std::time::Duration::from_micros((gap_ms * 1000.0) as u64);
         let _ = tokio::time::timeout(gap, task).await;
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;

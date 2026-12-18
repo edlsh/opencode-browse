@@ -1942,4 +1942,59 @@ mod tests {
         assert!(text.contains("CDP was used") && !text.contains("read-only"), "{text}");
         assert_eq!(browser.cdp_calls.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn press_escape_propagates_eviction_authorization_through_spawned_input_dispatch() {
+        use std::sync::Mutex as StdMutex;
+        struct RecordingCdp {
+            tab: TabId,
+            calls: StdMutex<Vec<(String, bool)>>,
+            tx: tokio::sync::broadcast::Sender<browse_core::CdpEvent>,
+        }
+        #[async_trait]
+        impl Cdp for RecordingCdp {
+            async fn send(&self, method: &str, _params: Value, _session: Option<&str>) -> std::result::Result<Value, browse_core::CdpError> {
+                let authorized = browse_core::protected_ui_eviction_allowed(self.tab);
+                self.calls.lock().unwrap().push((method.to_string(), authorized));
+                Ok(match method {
+                    "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "MAIN", "url": "https://example.test/" } } }),
+                    _ => json!({}),
+                })
+            }
+            fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::CdpEvent> {
+                self.tx.subscribe()
+            }
+        }
+        struct SingleTabBrowser {
+            cdp: Arc<RecordingCdp>,
+            state: Arc<TabState>,
+        }
+        #[async_trait]
+        impl Browser for SingleTabBrowser {
+            async fn open_tab(&self, _url: Option<&str>, _options: &TabOptions) -> anyhow::Result<TabInfo> { unreachable!() }
+            async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> { Ok(Vec::new()) }
+            async fn close_tab(&self, _tab: TabId) -> anyhow::Result<()> { Ok(()) }
+            async fn cdp(&self, _tab: TabId) -> anyhow::Result<Arc<dyn Cdp>> { Ok(self.cdp.clone()) }
+            async fn state(&self, _tab: TabId) -> anyhow::Result<Arc<TabState>> { Ok(self.state.clone()) }
+            async fn handoff(&self, _tab: TabId, _message: &str) -> anyhow::Result<HandoffResult> { unreachable!() }
+            async fn read_only(&self, _tab: TabId) -> bool { false }
+            async fn human_input(&self, _tab: TabId) -> bool { false }
+        }
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let cdp = Arc::new(RecordingCdp { tab: 7, calls: StdMutex::new(Vec::new()), tx });
+        let browser = Arc::new(SingleTabBrowser { cdp: cdp.clone(), state: Arc::new(TabState::default()) });
+        let ctx = ToolContext { browser, file_roots: Vec::new() };
+        let press_tool = tools().into_iter().find(|t| t.spec().name == "press").unwrap();
+
+        let out = press_tool.call(ctx.clone(), json!({ "tab": 7, "key": "Escape" })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let esc_keys: Vec<bool> = cdp.calls.lock().unwrap().iter().filter(|(m, _)| m == "Input.dispatchKeyEvent").map(|(_, a)| *a).collect();
+        assert!(!esc_keys.is_empty() && esc_keys.iter().all(|&a| a), "Escape key events must preserve eviction auth across tokio::spawn: {:?}", cdp.calls.lock().unwrap());
+
+        cdp.calls.lock().unwrap().clear();
+        let out = press_tool.call(ctx, json!({ "tab": 7, "key": "Enter" })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let enter_keys: Vec<bool> = cdp.calls.lock().unwrap().iter().filter(|(m, _)| m == "Input.dispatchKeyEvent").map(|(_, a)| *a).collect();
+        assert!(!enter_keys.is_empty() && enter_keys.iter().all(|&a| !a), "Enter key events must not authorize eviction: {:?}", cdp.calls.lock().unwrap());
+    }
 }
